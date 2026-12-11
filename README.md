@@ -41,4 +41,6 @@ Apply migrations (including `20261211200000_playback_connection_fences`) and reg
 
 Apply pending Prisma migrations before serving a new version. The account-link, authentication-session, playback-session and device tables restrict direct reads from browser roles. The catalog uses Supabase Realtime. Playback events use authenticated HTTP streaming through Express. Keep response buffering disabled on any proxy in front of `/playback/events`.
 
+Authenticated `POST /playback/command` responses include numeric `Server-Timing` stages. `tx` is the enclosing transaction time and includes the nested `catalog`, `session-lock`, `actor` and `write` query times when present. Allowed web origins can read the header; it contains no account or track data.
+
 Set `TEST_DATABASE_URL` to a migrated disposable PostgreSQL database before running `npm test` to include all integration tests. The backend GitHub Actions workflow provisions and migrates a PostgreSQL service before running the suite.

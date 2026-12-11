@@ -4,6 +4,7 @@ const {
   getSnapshot, registerDevice, removeDevice, detachDevice, heartbeat, acknowledge, applyCommand, PlaybackError,
 } = require('../services/playback');
 const { watchPlayback } = require('../services/playbackFeed');
+const { createPlaybackTiming, measurePhase } = require('../lib/playbackTiming');
 
 const router = express.Router();
 const owners = new Map();
@@ -13,26 +14,48 @@ const KEEPALIVE_INTERVAL = 12_000;
 const STREAM_DURATION = 60_000;
 let openStreams = 0;
 
+router.use((req, _res, next) => {
+  if (req.method === 'POST' && /^\/command\/?$/i.test(req.path)) req.playbackTiming = createPlaybackTiming();
+  next();
+});
 router.use(authenticateToken, (req, res, next) => {
+  req.playbackTiming?.authDone();
   res.set('Cache-Control', 'no-store');
   next();
 });
+
+function sendPlaybackTiming(req, res) {
+  if (!req.playbackTiming) return;
+  res.set('Server-Timing', req.playbackTiming.header());
+  // JavaScript may read this header only on the already allowlisted origin.
+  // Don't grant wildcard Timing-Allow-Origin access to this authenticated path.
+  const origin = req.get('Origin');
+  if (origin && res.get('Access-Control-Allow-Origin') === origin) {
+    res.append('Access-Control-Expose-Headers', 'Server-Timing');
+  }
+}
 
 function playbackEndpoint(handler) {
   return async (req, res, next) => {
     const { userId } = req.user;
     try {
-      const snapshot = await handler(userId, req.body, req.params);
+      const snapshot = await handler(userId, req.body, req.params, req.playbackTiming);
+      sendPlaybackTiming(req, res);
       res.json(snapshot);
     } catch (error) {
-      if (!(error instanceof PlaybackError)) return next(error);
-      if (error.status !== 409) return res.status(error.status).json({ error: error.message });
-      try {
-        const snapshot = await getSnapshot(userId);
-        return res.status(409).json({ error: error.message, snapshot });
-      } catch (readError) {
-        return next(readError);
+      if (error instanceof PlaybackError && error.status === 409) {
+        try {
+          const snapshot = await measurePhase(req.playbackTiming, 'snapshot', () => getSnapshot(userId));
+          sendPlaybackTiming(req, res);
+          return res.status(409).json({ error: error.message, snapshot });
+        } catch (readError) {
+          sendPlaybackTiming(req, res);
+          return next(readError);
+        }
       }
+      sendPlaybackTiming(req, res);
+      if (error instanceof PlaybackError) return res.status(error.status).json({ error: error.message });
+      return next(error);
     }
   };
 }
@@ -43,7 +66,7 @@ router.delete('/devices/:deviceId', playbackEndpoint((userId, body, params) => r
 router.post('/detach', playbackEndpoint(detachDevice));
 router.post('/heartbeat', playbackEndpoint(heartbeat));
 router.post('/ack', playbackEndpoint(acknowledge));
-router.post('/command', playbackEndpoint(applyCommand));
+router.post('/command', playbackEndpoint((userId, body, _params, timing) => applyCommand(userId, body, timing)));
 
 router.get('/events', (req, res) => {
   const { userId } = req.user;

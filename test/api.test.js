@@ -236,6 +236,29 @@ test('the legacy stream serves bytes and the storage stream redirects to the CDN
   assert.equal((await call('/tracks/3/stream')).status, 404);
 });
 
+test('playback timing is only exposed to the approved origin after authentication', async () => {
+  const origin = 'http://127.0.0.1:5173';
+  const unauthenticated = await call('/playback/command', { payload: {}, headers: { Origin: origin } });
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(unauthenticated.headers.get('Server-Timing'), null);
+
+  const command = await call('/playback/command', { token: memberToken, payload: {}, headers: { Origin: origin } });
+  assert.equal(command.status, 400);
+  assert.match(command.headers.get('Server-Timing'), /^auth;dur=\d+\.\d, device;dur=\d+\.\d, total;dur=\d+\.\d$/);
+  assert.equal(command.headers.get('Access-Control-Allow-Origin'), origin);
+  assert.ok(command.headers.get('Access-Control-Expose-Headers').includes('Server-Timing'));
+  assert.equal(command.headers.get('Timing-Allow-Origin'), null);
+
+  const blocked = await call('/playback/command', {
+    token: memberToken, payload: {}, headers: { Origin: 'https://unrelated.example.test' },
+  });
+  assert.equal(blocked.headers.get('Access-Control-Allow-Origin'), null);
+  assert.equal(blocked.headers.get('Access-Control-Expose-Headers'), null);
+  const catalog = await call('/tracks', { headers: { Origin: origin } });
+  assert.equal(catalog.headers.get('Server-Timing'), null);
+  assert.ok(!catalog.headers.get('Access-Control-Expose-Headers').includes('Server-Timing'));
+});
+
 test('catalog and playback CORS allow the canonical site and redirect alias only', async () => {
   const allowed = ['https://muisicunderlab.vercel.app', 'https://underlab-phi.vercel.app'];
   for (const origin of [...allowed, 'https://unrelated.vercel.app']) {

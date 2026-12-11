@@ -2,6 +2,7 @@ const { createHash, randomUUID, timingSafeEqual } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { Prisma } = require('@prisma/client');
 const prisma = require('../lib/prisma');
+const { measurePhase } = require('../lib/playbackTiming');
 const {
   ONLINE_MS, PlaybackError, emptySession, hasLiveLease, leaseDeadline, boundedPosition,
   projectedPosition, presentSession, optionalPosition, validatePlaybackCommand, validateDeviceId,
@@ -336,8 +337,9 @@ async function readActor(db, userId, credentials) {
   return actor;
 }
 
-async function mutateSession(userId, credentials, initialSession, version, transition, lockTracks = false) {
+async function mutateSession(userId, credentials, initialSession, version, transition, lockTracks = false, timing) {
   for (let attempt = 0; attempt < 5; attempt++) {
+    timing?.attempt?.();
     const updated = await prisma.$transaction(async db => {
       let before;
       let mutation;
@@ -351,14 +353,14 @@ async function mutateSession(userId, credentials, initialSession, version, trans
             SELECT *, clock_timestamp() AS "now" FROM "PlaybackSession" WHERE "userId" = ${userId}`;
         }
         checkSession(before, version);
-        actor = await readActor(db, userId, credentials);
+        actor = await measurePhase(timing, 'actor', () => readActor(db, userId, credentials));
         mutation = await transition(before, actor.now, db, actor);
       }
-      const session = await lockSession(db, userId);
+      const session = await measurePhase(timing, 'session-lock', () => lockSession(db, userId));
       checkSession(session, version);
       // A detached controller need not change session version. The credential
       // check AFTER taking the same row lock as detach fences its in-flight writes.
-      const current = await readActor(db, userId, credentials);
+      const current = await measurePhase(timing, 'actor', () => readActor(db, userId, credentials));
       if (lockTracks) {
         if (!sessionUnchanged(before, session) || current.supportsOwnerEpoch !== actor.supportsOwnerEpoch ||
             hasLiveLease(before, actor.now) !== hasLiveLease(session, current.now)) return false;
@@ -367,9 +369,9 @@ async function mutateSession(userId, credentials, initialSession, version, trans
       }
       if (!mutation) return true;
       const { changes, extendOnly } = mutation;
-      await db.playbackSession.update({
+      await measurePhase(timing, 'write', () => db.playbackSession.update({
         where: { userId }, data: extendOnly ? changes : { ...changes, version: { increment: 1 } },
-      });
+      }));
       return true;
     }, WRITE_TRANSACTION_OPTIONS);
     if (updated) return;
@@ -475,20 +477,37 @@ async function acknowledge(userId, body) {
   return changedSnapshot(userId);
 }
 
-async function catalogTracks(db, ids) {
+async function catalogTracks(db, ids, timing) {
   if (!ids.length) return new Map();
   // Track deletion locks the same rows before touching playback sessions.
-  const tracks = await db.$queryRaw(Prisma.sql`
+  const tracks = await measurePhase(timing, 'catalog', () => db.$queryRaw(Prisma.sql`
     SELECT "id", "duration"
     FROM "Track"
     WHERE "id" IN (${Prisma.join(ids)})
     ORDER BY "id"
     FOR KEY SHARE
-  `);
+  `));
   return new Map(tracks.map(track => [track.id, track]));
 }
 
-async function playChanges(db, session, now, deviceId, command) {
+async function firstNavigationTrack(db, queue, candidates, timing) {
+  if (!candidates.length) return null;
+  const ids = candidates.map(index => queue[index]);
+  // Use the already-computed queue order, but lock only the first matching
+  // catalog row. An unrelated deletion further into the queue must not block
+  // navigation. Keep track-before-session ordering with catalog deletion.
+  const [selected] = await measurePhase(timing, 'catalog', () => db.$queryRaw(Prisma.sql`
+    SELECT track."id", track."duration", candidate.ordinality::integer AS "ordinal"
+    FROM unnest(ARRAY[${Prisma.join(ids)}]::integer[]) WITH ORDINALITY AS candidate(id, ordinality)
+    JOIN "Track" AS track ON track."id" = candidate.id
+    ORDER BY candidate.ordinality
+    LIMIT 1
+    FOR KEY SHARE OF track
+  `));
+  return selected ? { ...selected, queueIndex: candidates[selected.ordinal - 1] } : null;
+}
+
+async function playChanges(db, session, now, deviceId, command, timing) {
   const fresh = command.freshStart === true;
   if (fresh && hasLiveLease(session, now) && session.activeDeviceId !== deviceId) {
     throw new PlaybackError(409, 'Another playback device still holds playback');
@@ -497,7 +516,7 @@ async function playChanges(db, session, now, deviceId, command) {
   const trackId = command.trackId ?? (command.queue ? queue[0] : session.trackId);
   if (!trackId) throw new PlaybackError(409, 'Select a track first');
   if (!queue.includes(trackId)) queue = [trackId];
-  const tracks = await catalogTracks(db, queue);
+  const tracks = await catalogTracks(db, queue, timing);
   if (!tracks.has(trackId)) throw new PlaybackError(404, 'Track no longer exists');
   queue = queue.filter(id => tracks.has(id));
   const index = queue.indexOf(trackId);
@@ -525,7 +544,7 @@ async function playChanges(db, session, now, deviceId, command) {
   };
 }
 
-async function navigationChanges(db, session, now, deviceId, command, canClaimByNavigation) {
+async function navigationChanges(db, session, now, deviceId, command, canClaimByNavigation, timing) {
   const fromEnded = command.type === 'ended';
   const position = projectedPosition(session, now);
   const live = hasLiveLease(session, now);
@@ -544,12 +563,11 @@ async function navigationChanges(db, session, now, deviceId, command, canClaimBy
   }
 
   const candidates = navigationCandidates(session, command.type, fromEnded);
-  const tracks = await catalogTracks(db, candidates.map(index => session.queue[index]));
-  const index = candidates.find(candidate => tracks.has(session.queue[candidate]));
-  if (index === undefined) {
+  const selected = await firstNavigationTrack(db, session.queue, candidates, timing);
+  if (!selected) {
     return { playing: false, position: fromEnded ? session.duration ?? position : position, positionAt: now };
   }
-  const trackId = session.queue[index];
+  const { id: trackId, duration, queueIndex } = selected;
   if (command.type === 'previous' && command.skipRestart && trackId === session.trackId) {
     // At the start of the queue, Previous restarts in place without resuming
     // a paused session or changing the output device.
@@ -559,7 +577,7 @@ async function navigationChanges(db, session, now, deviceId, command, canClaimBy
     ...(canClaimByNavigation || live ? claim(session, now, deviceId) : {
       activeDeviceId: null, ownerEpoch: null, leaseUntil: null,
     }),
-    trackId, duration: tracks.get(trackId).duration, queueIndex: index,
+    trackId, duration, queueIndex,
     playing: live || canClaimByNavigation, position: 0, positionAt: now, timelineRevision: randomUUID(),
   };
 }
@@ -582,7 +600,7 @@ async function transferChanges(db, userId, session, now, targetDeviceId) {
   }, now);
 }
 
-async function commandChanges(db, userId, session, now, deviceId, command, actor) {
+async function commandChanges(db, userId, session, now, deviceId, command, actor, timing) {
   if (command.type === 'transfer') return transferChanges(db, userId, session, now, command.targetDeviceId);
 
   const live = hasLiveLease(session, now);
@@ -596,7 +614,7 @@ async function commandChanges(db, userId, session, now, deviceId, command, actor
 
   switch (command.type) {
     case 'play':
-      return playChanges(db, session, now, deviceId, command);
+      return playChanges(db, session, now, deviceId, command, timing);
     case 'pause':
     case 'release': {
       if (command.type === 'release' && session.activeDeviceId !== deviceId) {
@@ -619,7 +637,7 @@ async function commandChanges(db, userId, session, now, deviceId, command, actor
     case 'next':
     case 'previous':
     case 'ended':
-      return navigationChanges(db, session, now, deviceId, command, !actor.supportsOwnerEpoch);
+      return navigationChanges(db, session, now, deviceId, command, !actor.supportsOwnerEpoch, timing);
     case 'setShuffle':
       if (session.shuffle === command.shuffle) return null;
       return { shuffle: command.shuffle, shuffleOrder: command.shuffle ? shuffledOrder(session.queue, session.queueIndex) : [] };
@@ -628,20 +646,22 @@ async function commandChanges(db, userId, session, now, deviceId, command, actor
   }
 }
 
-async function applyCommand(userId, body) {
-  const { credentials, session: initialSession } = await readDeviceSession(userId, body, true);
+async function applyCommand(userId, body, timing) {
+  const { credentials, session: initialSession } = await measurePhase(timing, 'device', () => readDeviceSession(userId, body, true));
   const version = expectedVersion(body);
   const epoch = validateOwnerEpoch(body.ownerEpoch);
   const command = validatePlaybackCommand(body.command);
   const lockTracks = ['play', 'next', 'previous', 'ended'].includes(command.type);
-  await mutateSession(userId, credentials, initialSession, version, async (session, now, db, actor) => {
+  const transition = async (session, now, db, actor) => {
     const own = session.activeDeviceId === credentials.id;
     if (own && (hasLiveLease(session, now) || command.type === 'release' || command.type === 'ended') &&
         !hasCurrentOwnerEpoch(actor, session, epoch)) throw new PlaybackError(409, 'Playback ownership changed');
-    const changes = await commandChanges(db, userId, session, now, credentials.id, command, actor);
+    const changes = await commandChanges(db, userId, session, now, credentials.id, command, actor, timing);
     return changes ? { changes } : null;
-  }, lockTracks);
-  return changedSnapshot(userId);
+  };
+  await measurePhase(timing, 'tx', () =>
+    mutateSession(userId, credentials, initialSession, version, transition, lockTracks, timing));
+  return measurePhase(timing, 'snapshot', () => changedSnapshot(userId));
 }
 
 module.exports = {
