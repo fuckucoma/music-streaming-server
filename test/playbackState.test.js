@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
   LEASE_MS, PlaybackError, emptySession, hasLiveLease, leaseDeadline, presentSession,
-  projectedPosition, navigationCandidates, shuffledOrder, validatePlaybackCommand, validatePositionReport,
+  projectedPosition, navigationCandidates, shuffledOrder, validatePlaybackCommand, validatePositionReport, positionReportChanges,
 } = require('../services/playbackState');
 
 const start = new Date(1_800_000_000_000);
@@ -64,5 +64,35 @@ test('commands and heartbeat reports reject invalid media and versions', () => {
     { type: 'seek', position: 12, seekId });
   assert.throws(() => validatePositionReport({ version: 3, trackId: 12, position: Infinity }), PlaybackError);
   assert.throws(() => validatePositionReport({ version: -1, trackId: 12, position: 1 }), PlaybackError);
-  assert.deepEqual(validatePositionReport({ version: 3, trackId: 12, position: 2 }), { version: 3, trackId: 12, position: 2 });
+  const report = { version: 3, trackId: 12, position: 2 };
+  assert.deepEqual(validatePositionReport(report), report);
+  const timed = { ...report, sampledAtServerTime: start.getTime() };
+  assert.deepEqual(validatePositionReport(timed), timed);
+  for (const invalid of [-1, 0.1, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, null, '1']) {
+    assert.throws(() => validatePositionReport({ ...report, sampledAtServerTime: invalid }), PlaybackError);
+  }
+});
+
+test('position reports keep a recent sample anchored at capture rather than receipt', () => {
+  const report = { version: active.version, trackId: active.trackId, position: 6, sampledAtServerTime: at(1500).getTime() };
+  const now = at(3000);
+  const change = positionReportChanges(active, now, report);
+  assert.deepEqual(change, { position: 6, positionAt: at(1500) });
+  assert.equal(projectedPosition({ ...active, ...change }, now), 7.5);
+  assert.deepEqual(positionReportChanges(active, now, { ...report, sampledAtServerTime: undefined }),
+    { position: 6, positionAt: now });
+});
+
+test('late, future and superseded position reports cannot reset the current timeline', () => {
+  const report = { version: active.version, trackId: active.trackId, position: 2 };
+  const anchored = { ...active, positionAt: at(3000) };
+  const now = at(4200);
+  for (const sampledAt of [2000, 2999, 4201]) {
+    assert.equal(positionReportChanges(anchored, now, { ...report, sampledAtServerTime: at(sampledAt).getTime() }), null);
+  }
+  assert.equal(positionReportChanges(active, now, { ...report, sampledAtServerTime: at(2199).getTime() }), null);
+  assert.ok(positionReportChanges(active, now, { ...report, sampledAtServerTime: at(2200).getTime() }));
+  assert.equal(positionReportChanges(anchored, now, { ...report, version: 1 }), null);
+  assert.equal(positionReportChanges(anchored, now, { ...report, trackId: 13 }), null);
+  assert.equal(positionReportChanges({ ...anchored, playing: false }, now, report), null);
 });

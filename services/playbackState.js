@@ -2,6 +2,7 @@ const { positiveInt } = require('../lib/validation');
 
 const LEASE_MS = 30_000;
 const ONLINE_MS = 60_000;
+const POSITION_REPORT_MAX_AGE_MS = 2_000;
 const MAX_QUEUE = 300;
 const MAX_POSITION = 7 * 24 * 60 * 60;
 const repeatOptions = new Set(['none', 'all', 'one']);
@@ -86,7 +87,25 @@ function validatePositionReport(report) {
   }
   const position = optionalPosition(report.position);
   if (position === undefined) throw new PlaybackError(400, 'Playback position required');
-  return { trackId: validateTrackId(report.trackId), version: report.version, position };
+  const { sampledAtServerTime } = report;
+  if (sampledAtServerTime !== undefined && (!Number.isSafeInteger(sampledAtServerTime) || sampledAtServerTime < 0)) {
+    throw new PlaybackError(400, 'Invalid position sample time');
+  }
+  return {
+    trackId: validateTrackId(report.trackId), version: report.version, position,
+    ...(sampledAtServerTime !== undefined && { sampledAtServerTime }),
+  };
+}
+
+function positionReportChanges(session, now, report) {
+  if (!session.playing || !report || report.version !== session.version || report.trackId !== session.trackId) return null;
+  const receivedAt = now.getTime();
+  // Untimed reports are supported for clients deployed before sample timestamps.
+  const sampledAt = report.sampledAtServerTime ?? receivedAt;
+  if (sampledAt > receivedAt || receivedAt - sampledAt > POSITION_REPORT_MAX_AGE_MS ||
+      sampledAt < session.positionAt.getTime()) return null;
+
+  return { position: boundedPosition(report.position, session.duration), positionAt: new Date(sampledAt) };
 }
 
 function validatePlaybackCommand(command) {
@@ -166,5 +185,5 @@ function navigationCandidates(session, direction, fromEnded) {
 module.exports = {
   LEASE_MS, ONLINE_MS, PlaybackError, emptySession, hasLiveLease, leaseDeadline, boundedPosition,
   projectedPosition, presentSession, optionalPosition, validatePlaybackCommand, validateDeviceId,
-  validatePositionReport, shuffledOrder, navigationCandidates,
+  validatePositionReport, positionReportChanges, shuffledOrder, navigationCandidates,
 };

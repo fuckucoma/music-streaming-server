@@ -138,14 +138,32 @@ test('linked devices share a queue, receive remote controls and hand off one out
   assert.equal(corrected.session.timelineRevision, start.session.timelineRevision);
   assert.ok(corrected.session.position >= 15);
 
+  const sampledAtServerTime = corrected.serverTime;
+  const timed = await api('/playback/heartbeat', {
+    token: browser,
+    body: { ...desktop, report: { trackId: first, version: start.session.version, position: 16, sampledAtServerTime } },
+  });
+  assert.equal(timed.session.positionAt, sampledAtServerTime);
+  assert.ok(timed.session.position >= 16);
+  const delayed = await api('/playback/heartbeat', {
+    token: browser,
+    body: { ...desktop, report: {
+      trackId: first, version: start.session.version, position: 1,
+      sampledAtServerTime: sampledAtServerTime - 3000,
+    } },
+  });
+  assert.equal(delayed.session.positionAt, timed.session.positionAt);
+  assert.equal(delayed.session.anchorPosition, 16);
+  assert.ok(delayed.session.leaseUntil >= timed.session.leaseUntil);
+
   const pause = await command(telegram, phone, start.session.version, { type: 'pause' });
   assert.equal((await api('/playback/session', { token: browser })).session.playing, false);
   assert.equal(pause.session.activeDeviceId, desktop.deviceId);
-  assert.equal(pause.session.leaseUntil, corrected.session.leaseUntil);
+  assert.equal(pause.session.leaseUntil, delayed.session.leaseUntil);
   assert.equal(pause.session.timelineRevision, start.session.timelineRevision);
   const resume = await command(telegram, phone, pause.session.version, { type: 'play' });
   assert.equal(resume.session.activeDeviceId, desktop.deviceId);
-  assert.equal(resume.session.leaseUntil, corrected.session.leaseUntil);
+  assert.equal(resume.session.leaseUntil, delayed.session.leaseUntil);
   assert.equal(resume.session.timelineRevision, start.session.timelineRevision);
   const shuffled = await command(telegram, phone, resume.session.version, { type: 'setShuffle', shuffle: true });
   const repeated = await command(telegram, phone, shuffled.session.version, { type: 'setRepeat', repeat: 'one' });
@@ -154,7 +172,7 @@ test('linked devices share a queue, receive remote controls and hand off one out
   const seekId = randomUUID();
   const seek = await command(telegram, phone, repeated.session.version, { type: 'seek', position: 35, seekId });
   assert.equal(seek.session.activeDeviceId, desktop.deviceId);
-  assert.equal(seek.session.leaseUntil, corrected.session.leaseUntil);
+  assert.equal(seek.session.leaseUntil, delayed.session.leaseUntil);
   assert.equal(seek.session.timelineRevision, seekId);
   assert.ok(seek.session.position >= 35);
   assert.equal((await read(snapshot => snapshot.session.version === seek.session.version)).session.timelineRevision, seekId);

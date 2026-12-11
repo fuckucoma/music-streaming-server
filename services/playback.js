@@ -5,7 +5,7 @@ const prisma = require('../lib/prisma');
 const {
   ONLINE_MS, PlaybackError, emptySession, hasLiveLease, leaseDeadline, boundedPosition,
   projectedPosition, presentSession, optionalPosition, validatePlaybackCommand, validateDeviceId,
-  validatePositionReport, shuffledOrder, navigationCandidates,
+  validatePositionReport, positionReportChanges, shuffledOrder, navigationCandidates,
 } = require('./playbackState');
 
 const MAX_DEVICES = 20;
@@ -180,37 +180,40 @@ async function removeDevice(userId, targetDeviceId) {
   return changedSnapshot(userId);
 }
 
-async function verifyDevice(userId, body, touch = false) {
+async function readDeviceSession(userId, body, touch = false) {
   const credentials = deviceCredentials(body);
   const where = deviceWhere(userId, credentials.id);
-  const device = touch
-    ? (await prisma.$queryRaw`
-        SELECT "keyHash", "lastSeenAt", clock_timestamp() AS "now"
-        FROM "PlaybackDevice" WHERE "userId" = ${userId} AND id = ${credentials.id}::uuid`)[0]
-    : await prisma.playbackDevice.findUnique({ where });
-  if (!matchesDevice(device, credentials)) throw new PlaybackError(403, 'Unknown playback device');
-  if (touch) {
-    const { now } = device;
-    if (now.getTime() - device.lastSeenAt.getTime() >= PRESENCE_WRITE_INTERVAL) {
-      const touched = await prisma.playbackDevice.updateMany({
-        where: { userId, id: credentials.id, keyHash: credentials.keyHash, lastSeenAt: { lt: now } },
-        data: { lastSeenAt: now },
-      });
-      if (!touched.count) {
-        const current = await prisma.playbackDevice.findUnique({ where });
-        if (!matchesDevice(current, credentials)) throw new PlaybackError(403, 'Unknown playback device');
-      }
+  const [row] = await prisma.$queryRaw`
+    SELECT session.*, device."keyHash", device."lastSeenAt", clock_timestamp() AS "now"
+    FROM "PlaybackDevice" device
+    LEFT JOIN "PlaybackSession" session ON session."userId" = device."userId"
+    WHERE device."userId" = ${userId} AND device.id = ${credentials.id}::uuid`;
+  if (!matchesDevice(row, credentials)) throw new PlaybackError(403, 'Unknown playback device');
+  if (touch && row.now.getTime() - row.lastSeenAt.getTime() >= PRESENCE_WRITE_INTERVAL) {
+    const touched = await prisma.playbackDevice.updateMany({
+      where: { userId, id: credentials.id, keyHash: credentials.keyHash, lastSeenAt: { lt: row.now } },
+      data: { lastSeenAt: row.now },
+    });
+    if (!touched.count) {
+      const current = await prisma.playbackDevice.findUnique({ where });
+      if (!matchesDevice(current, credentials)) throw new PlaybackError(403, 'Unknown playback device');
     }
+    // A competing presence write may have held a row lock. Sample the timeline again.
+    return { deviceId: credentials.id };
   }
-  return credentials.id;
+  return { deviceId: credentials.id, session: row };
 }
 
-async function mutateSession(userId, version, transition, lockTracks = false) {
+async function mutateSession(userId, initialSession, version, transition, lockTracks = false) {
   for (let attempt = 0; attempt < 5; attempt++) {
     const update = async db => {
-      const [session] = await db.$queryRaw`
-        SELECT *, clock_timestamp() AS "now" FROM "PlaybackSession" WHERE "userId" = ${userId}`;
-      if (!session) throw new PlaybackError(403, 'No registered playback session');
+      // The write predicate validates the initial read even when the catalog transaction starts later.
+      let session = attempt === 0 ? initialSession : undefined;
+      if (!session) {
+        [session] = await db.$queryRaw`
+          SELECT *, clock_timestamp() AS "now" FROM "PlaybackSession" WHERE "userId" = ${userId}`;
+      }
+      if (session?.userId == null) throw new PlaybackError(403, 'No registered playback session');
       if (version !== undefined && session.version !== version) {
         throw new PlaybackError(409, 'Playback session changed');
       }
@@ -251,9 +254,9 @@ function finishHandoff(session, now, position) {
 }
 
 async function heartbeat(userId, body) {
-  const deviceId = await verifyDevice(userId, body, true);
+  const { deviceId, session: initialSession } = await readDeviceSession(userId, body, true);
   const report = validatePositionReport(body.report);
-  await mutateSession(userId, undefined, (session, now) => {
+  await mutateSession(userId, initialSession, undefined, (session, now) => {
     const live = hasLiveLease(session, now);
     if (!live && session.pendingDeviceId === deviceId) {
       return { changes: finishHandoff(session, now) };
@@ -261,12 +264,7 @@ async function heartbeat(userId, body) {
     if (live && session.activeDeviceId === deviceId && !session.pendingDeviceId) {
       const deadline = leaseDeadline(now);
       const changes = { leaseUntil: deadline > session.leaseUntil ? deadline : session.leaseUntil };
-      if (session.playing && now >= session.positionAt &&
-          report?.version === session.version && report.trackId === session.trackId) {
-        changes.position = boundedPosition(report.position, session.duration);
-        changes.positionAt = now;
-      }
-      return { changes, extendOnly: true };
+      return { changes: { ...changes, ...positionReportChanges(session, now, report) }, extendOnly: true };
     }
     return null;
   });
@@ -298,10 +296,10 @@ async function heartbeat(userId, body) {
 }
 
 async function acknowledge(userId, body) {
-  const deviceId = await verifyDevice(userId, body);
+  const { deviceId, session: initialSession } = await readDeviceSession(userId, body);
   const version = expectedVersion(body);
   const position = optionalPosition(body.position);
-  await mutateSession(userId, version, (session, now) => {
+  await mutateSession(userId, initialSession, version, (session, now) => {
     if (session.activeDeviceId !== deviceId) throw new PlaybackError(403, 'Only the outgoing device may acknowledge');
     if (!session.pendingDeviceId) throw new PlaybackError(409, 'No pending handoff');
     return { changes: finishHandoff(session, now, position) };
@@ -450,11 +448,11 @@ async function commandChanges(db, userId, session, now, deviceId, command) {
 }
 
 async function applyCommand(userId, body) {
-  const deviceId = await verifyDevice(userId, body, true);
+  const { deviceId, session: initialSession } = await readDeviceSession(userId, body, true);
   const version = expectedVersion(body);
   const command = validatePlaybackCommand(body.command);
   const lockTracks = ['play', 'next', 'previous', 'ended'].includes(command.type);
-  await mutateSession(userId, version, async (session, now, db) => {
+  await mutateSession(userId, initialSession, version, async (session, now, db) => {
     const changes = await commandChanges(db, userId, session, now, deviceId, command);
     return changes ? { changes } : null;
   }, lockTracks);
