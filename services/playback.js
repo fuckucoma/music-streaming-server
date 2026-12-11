@@ -25,9 +25,19 @@ function publishPlaybackChange(userId, snapshot) {
   events.emit(String(userId), snapshot);
 }
 
-async function changedSnapshot(userId) {
+async function changedSnapshot(userId, ownerPresence) {
   try {
     const snapshot = await getSnapshot(userId);
+    if (ownerPresence && snapshot.session.activeDeviceId === ownerPresence.deviceId &&
+        snapshot.session.ownerEpoch === ownerPresence.ownerEpoch && !snapshot.session.pendingDeviceId &&
+        snapshot.session.leaseUntil > snapshot.serverTime) {
+      const connected = new Set(snapshot.devices.filter(device => device.online).map(device => device.id));
+      const observedDeviceIds = ownerPresence.observedDeviceIds.filter(id =>
+        id !== ownerPresence.deviceId && connected.has(id));
+      if (connected.has(ownerPresence.deviceId) && observedDeviceIds.length) {
+        snapshot.ownerPresence = { ...ownerPresence, observedDeviceIds };
+      }
+    }
     publishPlaybackChange(userId, snapshot);
     return snapshot;
   } catch (error) {
@@ -72,6 +82,25 @@ function isOnline(device, now) {
   return Boolean(device && !device.disconnectedAt && now.getTime() - device.lastSeenAt.getTime() < ONLINE_MS);
 }
 
+async function hasOnlineDevices(db, userId, now) {
+  return Boolean(await db.playbackDevice.findFirst({
+    where: { userId, disconnectedAt: null, lastSeenAt: { gt: new Date(now.getTime() - ONLINE_MS) } },
+    select: { id: true },
+  }));
+}
+
+function resetPlayback(session, now) {
+  if (!session || !(session.trackId != null || session.duration != null || session.queue.length ||
+      session.queueIndex !== -1 || session.shuffleOrder.length || session.activeDeviceId ||
+      session.ownerEpoch || session.pendingDeviceId || session.leaseUntil || session.handoffResume ||
+      session.playing || session.position || session.shuffle || session.repeat !== 'none')) return null;
+  return {
+    activeDeviceId: null, ownerEpoch: null, pendingDeviceId: null, leaseUntil: null, handoffResume: false,
+    trackId: null, duration: null, queue: [], queueIndex: -1, shuffleOrder: [],
+    playing: false, position: 0, positionAt: now, shuffle: false, repeat: 'none', timelineRevision: randomUUID(),
+  };
+}
+
 async function lockSession(db, userId) {
   const [session] = await db.$queryRaw`
     SELECT * FROM "PlaybackSession" WHERE "userId" = ${userId} FOR UPDATE`;
@@ -96,6 +125,7 @@ async function getSnapshot(userId) {
   const serverTime = now.getTime();
   return {
     serverTime,
+    confirmsOwnerPresence: true,
     session: presentSession(session.userId === null ? emptySession : session, now),
     devices: devices.map(device => ({
       ...device,
@@ -124,10 +154,15 @@ async function registerDevice(userId, body) {
     const where = deviceWhere(userId, credentials.id);
     const device = await tx.playbackDevice.findUnique({ where });
     const data = { name, platform: body.platform, lastSeenAt: now, supportsOwnerEpoch: body.supportsOwnerEpoch === true };
+    const staleContext = currentSession && !hasLiveLease(currentSession, now) ? resetPlayback(currentSession, now) : null;
+    const coldReset = staleContext && !await hasOnlineDevices(tx, userId, now) ? staleContext : null;
     if (device) {
       if (!matchesDevice(device, credentials)) throw new PlaybackError(403, 'Device credentials do not match');
       if (device.disconnectedAt) throw new PlaybackError(410, 'Playback connection is detached');
       await tx.playbackDevice.update({ where, data: { ...data, supportsOwnerEpoch: device.supportsOwnerEpoch || data.supportsOwnerEpoch } });
+      if (coldReset) await tx.playbackSession.update({
+        where: { userId }, data: { ...coldReset, version: { increment: 1 } },
+      });
       return;
     }
 
@@ -153,8 +188,8 @@ async function registerDevice(userId, body) {
       if (!removed.count) throw new PlaybackError(409, 'Device roster changed');
       evicted = true;
     }
-    if (pruned.count || evicted) {
-      await tx.playbackSession.update({ where: { userId }, data: { version: { increment: 1 } } });
+    if (coldReset || pruned.count || evicted) {
+      await tx.playbackSession.update({ where: { userId }, data: { ...coldReset, version: { increment: 1 } } });
     }
     await tx.playbackDevice.create({ data: { ...data, ...credentials, userId } });
   }, WRITE_TRANSACTION_OPTIONS);
@@ -217,16 +252,19 @@ async function detachDevice(userId, body) {
     if (device.disconnectedAt) return;
     await tx.playbackDevice.update({ where, data: { disconnectedAt: now } });
     if (!session) return;
+    const live = hasLiveLease(session, now);
+    const stoppedOwner = session.activeDeviceId === credentials.id && Boolean(epoch && epoch === session.ownerEpoch);
     let changes;
-    if (session.pendingDeviceId === credentials.id) {
+    if ((stoppedOwner || !live) && !await hasOnlineDevices(tx, userId, now)) {
+      changes = resetPlayback(session, now);
+    } else if (session.pendingDeviceId === credentials.id) {
       // The outgoing device may already have stopped while sending its ACK.
       // Keep its lease fence but don't spontaneously resume the audio.
       changes = {
         pendingDeviceId: null, handoffResume: false, playing: false,
         position: projectedPosition(session, now), positionAt: now, timelineRevision: randomUUID(),
       };
-    } else if (session.activeDeviceId === credentials.id &&
-        (session.ownerEpoch ? epoch === session.ownerEpoch : !hasLiveLease(session, now))) {
+    } else if (session.activeDeviceId === credentials.id && (stoppedOwner || !live)) {
       // Only a close for this ownership epoch proves the current output stopped.
       const position = epoch && version === session.version ? reported : undefined;
       const target = session.pendingDeviceId
@@ -358,11 +396,21 @@ function finishHandoff(session, now, position) {
   };
 }
 
+function observedDevices(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_DEVICES) {
+    throw new PlaybackError(400, 'Invalid observed playback devices');
+  }
+  return [...new Set(value.map(validateDeviceId))];
+}
+
 async function heartbeat(userId, body) {
+  const observedDeviceIds = observedDevices(body?.observedDeviceIds);
   const { credentials, session: initialSession } = await readDeviceSession(userId, body, true);
   const deviceId = credentials.id;
   const epoch = validateOwnerEpoch(body.ownerEpoch);
   const report = validatePositionReport(body.report);
+  let ownerPresence;
   await mutateSession(userId, credentials, initialSession, undefined, (session, now, _db, actor) => {
     const live = hasLiveLease(session, now);
     if (!live && session.pendingDeviceId === deviceId) {
@@ -370,12 +418,16 @@ async function heartbeat(userId, body) {
     }
     if (live && session.activeDeviceId === deviceId && !session.pendingDeviceId && hasCurrentOwnerEpoch(actor, session, epoch)) {
       const deadline = leaseDeadline(now);
-      const changes = { leaseUntil: deadline > session.leaseUntil ? deadline : session.leaseUntil };
+      const renewed = deadline > session.leaseUntil;
+      if (renewed && epoch && epoch === session.ownerEpoch && observedDeviceIds.length) {
+        ownerPresence = { deviceId, ownerEpoch: epoch, observedDeviceIds };
+      }
+      const changes = { leaseUntil: renewed ? deadline : session.leaseUntil };
       return { changes: { ...changes, ...positionReportChanges(session, now, report) }, extendOnly: true };
     }
     return null;
   });
-  if (body.waitForHandoff !== true) return changedSnapshot(userId);
+  if (body.waitForHandoff !== true) return changedSnapshot(userId, ownerPresence);
 
   let grant;
   let wake;
@@ -387,7 +439,7 @@ async function heartbeat(userId, body) {
     if (grant.session.version > pendingVersion) wake?.(grant);
   });
   try {
-    const snapshot = await changedSnapshot(userId);
+    const snapshot = await changedSnapshot(userId, ownerPresence);
     if (snapshot.session.pendingDeviceId !== deviceId) return snapshot;
     pendingVersion = snapshot.session.version;
     if (grant?.session.version > snapshot.session.version) return grant;
@@ -437,7 +489,11 @@ async function catalogTracks(db, ids) {
 }
 
 async function playChanges(db, session, now, deviceId, command) {
-  let queue = command.queue ?? session.queue;
+  const fresh = command.freshStart === true;
+  if (fresh && hasLiveLease(session, now) && session.activeDeviceId !== deviceId) {
+    throw new PlaybackError(409, 'Another playback device still holds playback');
+  }
+  let queue = command.queue ?? (fresh ? [command.trackId] : session.queue);
   const trackId = command.trackId ?? (command.queue ? queue[0] : session.trackId);
   if (!trackId) throw new PlaybackError(409, 'Select a track first');
   if (!queue.includes(trackId)) queue = [trackId];
@@ -448,9 +504,9 @@ async function playChanges(db, session, now, deviceId, command) {
   const duration = tracks.get(trackId).duration;
   const sameTrack = session.trackId === trackId;
   const unchangedQueue = queue.length === session.queue.length && queue.every((id, i) => id === session.queue[i]);
-  const position = command.position ?? (sameTrack ? projectedPosition(session, now) : 0);
+  const position = fresh ? 0 : command.position ?? (sameTrack ? projectedPosition(session, now) : 0);
   const playingFrom = duration !== null && position >= duration ? 0 : position;
-  const movesTimeline = !sameTrack || !hasLiveLease(session, now) ||
+  const movesTimeline = fresh || !sameTrack || !hasLiveLease(session, now) ||
     command.position !== undefined || playingFrom !== position;
   return {
     ...claim(session, now, deviceId),
@@ -458,7 +514,8 @@ async function playChanges(db, session, now, deviceId, command) {
     duration,
     queue,
     queueIndex: index,
-    shuffleOrder: session.shuffle && !(sameTrack && unchangedQueue)
+    ...(fresh && { shuffle: false, repeat: 'none' }),
+    shuffleOrder: fresh ? [] : session.shuffle && !(sameTrack && unchangedQueue)
       ? shuffledOrder(queue, index)
       : session.shuffleOrder,
     playing: true,

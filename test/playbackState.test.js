@@ -60,6 +60,10 @@ test('natural end respects saved shuffle order and repeats only in repeat-all mo
 test('commands and heartbeat reports reject invalid media and versions', () => {
   assert.deepEqual(validatePlaybackCommand({ type: 'play', trackId: 12, queue: [12, 12, 13] }).queue, [12, 13]);
   assert.throws(() => validatePlaybackCommand({ type: 'play', trackId: 12, queue: [13] }), PlaybackError);
+  assert.throws(() => validatePlaybackCommand({ type: 'play', freshStart: true }), PlaybackError);
+  assert.throws(() => validatePlaybackCommand({ type: 'play', trackId: 12, freshStart: 'true' }), PlaybackError);
+  assert.equal(validatePlaybackCommand({ type: 'play', trackId: 12, freshStart: true }).freshStart, true);
+  assert.deepEqual(validatePlaybackCommand({ type: 'play', queue: [12], freshStart: true }).queue, [12]);
   assert.deepEqual(validatePlaybackCommand({ type: 'previous' }), { type: 'previous' });
   assert.deepEqual(validatePlaybackCommand({ type: 'previous', skipRestart: false }),
     { type: 'previous', skipRestart: false });

@@ -333,8 +333,8 @@ test('linked devices share a queue, receive remote controls and hand off one out
       body: { ...credentials, expectedVersion: base.session.version, command: details, ownerEpoch },
       status,
     });
-    const beat = (credentials, ownerEpoch, report, status) => api('/playback/heartbeat', {
-      token: browser, body: { ...credentials, ownerEpoch, report }, status,
+    const beat = (credentials, ownerEpoch, report, status, observedDeviceIds) => api('/playback/heartbeat', {
+      token: browser, body: { ...credentials, ownerEpoch, report, observedDeviceIds }, status,
     });
     const ack = (credentials, base, ownerEpoch, position, status) => api('/playback/ack', {
       token: browser, body: { ...credentials, expectedVersion: base.session.version, ownerEpoch, position }, status,
@@ -401,7 +401,27 @@ test('linked devices share a queue, receive remote controls and hand off one out
     assert.equal(afterRace.session.playing, true);
     assert.equal(afterRace.session.activeDeviceId, a.deviceId);
 
+    const joining = make('New page');
+    const unknownProof = await beat(a, epochA, undefined, undefined, [joining.deviceId]);
+    assert.equal(unknownProof.confirmsOwnerPresence, true);
+    assert.equal(unknownProof.ownerPresence, undefined);
+    const joined = await register(joining);
+    assert.equal(joined.confirmsOwnerPresence, true);
+    assert.equal(joined.ownerPresence, undefined);
+    const controllerProof = await beat(joining, epochA, undefined, undefined, [a.deviceId]);
+    assert.equal(controllerProof.ownerPresence, undefined, 'an ordinary controller cannot prove owner presence');
+    const observed = await beat(a, epochA, undefined, undefined, [joining.deviceId, a.deviceId, joining.deviceId, randomUUID()]);
+    assert.deepEqual(observed.ownerPresence, {
+      deviceId: a.deviceId, ownerEpoch: epochA, observedDeviceIds: [joining.deviceId],
+    });
+    const readOnly = await api('/playback/session', { token: browser });
+    assert.equal(readOnly.ownerPresence, undefined, 'ordinary snapshot reads cannot confirm presence');
+    await beat(a, epochA, undefined, 400, ['not-a-device-id']);
+    await beat(a, epochA, undefined, 400, Array(21).fill(joining.deviceId));
+
     const toB = await send(b, onA, { type: 'transfer', targetDeviceId: b.deviceId });
+    const pendingProof = await beat(a, epochA, undefined, undefined, [joining.deviceId]);
+    assert.equal(pendingProof.ownerPresence, undefined, 'the outgoing owner cannot prove presence during handoff');
     await ack(a, toB, null, 17, 409);
     const onB = await ack(a, toB, epochA, 17);
     assert.equal(onB.session.activeDeviceId, b.deviceId);
@@ -414,7 +434,8 @@ test('linked devices share a queue, receive remote controls and hand off one out
     assert.notEqual(epochAgainA, onB.session.ownerEpoch);
 
     const sample = { version: againA.session.version, trackId: first, position: 30 };
-    const stale = await beat(a, epochA, sample);
+    const stale = await beat(a, epochA, sample, undefined, [joining.deviceId]);
+    assert.equal(stale.ownerPresence, undefined, 'an obsolete owner epoch cannot prove presence');
     assert.equal(stale.session.leaseUntil, againA.session.leaseUntil);
     assert.equal(stale.session.anchorPosition, 19);
     const unfenced = await beat(a, null, sample);
@@ -497,7 +518,111 @@ test('linked devices share a queue, receive remote controls and hand off one out
     assert.equal(closed.session.leaseUntil, null);
     assert.equal(closed.session.playing, false);
     assert.equal(closed.session.anchorPosition, 22);
-    assert.deepEqual(closed.session.queue, [first, second]);
+    assert.deepEqual(closed.session.queue, [first, second], 'connected controllers retain the context when owner closes');
+  });
+
+  await t.test('the last device discards playback context and a cold selection starts fresh', async () => {
+    const make = name => ({ ...device(name, 'browser'), supportsOwnerEpoch: true });
+    const register = credentials => api('/playback/devices', { token: otherToken, body: credentials });
+    const send = (credentials, base, details, ownerEpoch, status) => api('/playback/command', {
+      token: otherToken,
+      body: { ...credentials, expectedVersion: base.session.version, command: details, ownerEpoch },
+      status,
+    });
+    const close = (credentials, base) => api('/playback/detach', {
+      token: otherToken, body: { ...credentials, expectedVersion: base.session.version, ownerEpoch: base.session.ownerEpoch },
+    });
+    function assertEmpty(snapshot) {
+      assert.equal(snapshot.session.trackId, null);
+      assert.equal(snapshot.session.duration, null);
+      assert.deepEqual(snapshot.session.queue, []);
+      assert.equal(snapshot.session.queueIndex, -1);
+      assert.equal(snapshot.session.activeDeviceId, null);
+      assert.equal(snapshot.session.ownerEpoch, null);
+      assert.equal(snapshot.session.leaseUntil, null);
+      assert.equal(snapshot.session.anchorPosition, 0);
+      assert.equal(snapshot.session.playing, false);
+      assert.equal(snapshot.session.shuffle, false);
+      assert.equal(snapshot.session.repeat, 'none');
+    }
+
+    const player = make('First connection');
+    const before = await register(player);
+    assertEmpty(before);
+    await send(player, before, { type: 'play', freshStart: true }, undefined, 400);
+    const playing = await send(player, before, { type: 'play', trackId: first, queue: [first, second], position: 32 });
+    const shuffle = await send(player, playing, { type: 'setShuffle', shuffle: true }, playing.session.ownerEpoch);
+    const repeat = await send(player, shuffle, { type: 'setRepeat', repeat: 'all' }, playing.session.ownerEpoch);
+
+    // Registration wins the race against unload: the close cannot assume
+    // nobody is listening or checking when another connection is present.
+    const reloaded = make('Reloaded connection');
+    const joined = await register(reloaded);
+    assert.deepEqual(joined.session.queue, [first, second]);
+    assert.equal(joined.session.ownerEpoch, repeat.session.ownerEpoch);
+    const blocked = await send(reloaded, joined, { type: 'play', freshStart: true, trackId: first, queue: [first] }, undefined, 409);
+    assert.equal(blocked.snapshot.session.ownerEpoch, repeat.session.ownerEpoch);
+    assert.equal(blocked.snapshot.session.shuffle, true);
+    const kept = await close(player, repeat);
+    assert.equal(kept.session.trackId, first);
+    assert.deepEqual(kept.session.queue, [first, second]);
+    assert.ok(kept.session.anchorPosition >= 32);
+    assert.equal(kept.session.playing, false);
+    const fresh = await send(reloaded, kept, { type: 'play', freshStart: true, trackId: first, queue: [first], position: 31 });
+    assert.equal(fresh.session.trackId, first);
+    assert.equal(fresh.session.anchorPosition, 0);
+    assert.deepEqual(fresh.session.queue, [first]);
+    assert.equal(fresh.session.shuffle, false);
+    assert.equal(fresh.session.repeat, 'none');
+    assert.equal(fresh.session.activeDeviceId, reloaded.deviceId);
+    assert.notEqual(fresh.session.timelineRevision, kept.session.timelineRevision);
+    const empty = await close(reloaded, fresh);
+    assertEmpty(empty);
+    assert.deepEqual(empty.devices, []);
+    assert.equal(empty.session.version, fresh.session.version + 1);
+    assert.notEqual(empty.session.timelineRevision, fresh.session.timelineRevision);
+
+    // Retain the checkpoint until lease timeout when an unload did not arrive.
+    const hardClosed = make('Hard-close connection');
+    const reopened = await register(hardClosed);
+    assertEmpty(reopened);
+    const hardPlaying = await send(hardClosed, reopened, { type: 'play', trackId: second, queue: [second, first], position: 27 });
+    const prooflessClose = await api('/playback/detach', {
+      token: otherToken, body: { ...hardClosed, ownerEpoch: randomUUID(), expectedVersion: hardPlaying.session.version },
+    });
+    assert.equal(prooflessClose.session.ownerEpoch, hardPlaying.session.ownerEpoch);
+    assert.equal(prooflessClose.session.leaseUntil, hardPlaying.session.leaseUntil);
+    assert.deepEqual(prooflessClose.session.queue, [second, first]);
+    const networkRestart = make('After lease expiry');
+    const beforeExpiry = await register(networkRestart);
+    assert.equal(beforeExpiry.session.ownerEpoch, hardPlaying.session.ownerEpoch);
+    await prisma.playbackSession.update({
+      where: { userId: otherUser.id }, data: { leaseUntil: new Date(Date.now() - 1_000) },
+    });
+    await prisma.playbackDevice.update({
+      where: { userId_id: { userId: otherUser.id, id: networkRestart.deviceId } },
+      data: { lastSeenAt: new Date(Date.now() - 61_000) },
+    });
+    const afterExpiry = await register(make('First live connection after expiry'));
+    assertEmpty(afterExpiry);
+    assert.notEqual(afterExpiry.session.timelineRevision, hardPlaying.session.timelineRevision);
+
+    // A disconnected controller may be last even with an expired offline owner.
+    const afterNetwork = make('Waits for the owner');
+    const listener = await register(afterNetwork);
+    const oldOwner = make('Owner that lost network');
+    const ownerRegistered = await register(oldOwner);
+    const oldPlaying = await send(oldOwner, ownerRegistered, { type: 'play', freshStart: true, trackId: first, queue: [first] });
+    await prisma.playbackSession.update({
+      where: { userId: otherUser.id }, data: { leaseUntil: new Date(Date.now() - 1_000) },
+    });
+    await prisma.playbackDevice.updateMany({
+      where: { userId: otherUser.id, id: { not: afterNetwork.deviceId }, disconnectedAt: null },
+      data: { lastSeenAt: new Date(Date.now() - 61_000) },
+    });
+    const gone = await close(afterNetwork, oldPlaying);
+    assertEmpty(gone);
+    assert.equal(gone.session.version, oldPlaying.session.version + 1);
   });
 });
 

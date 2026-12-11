@@ -87,6 +87,34 @@ test('same-owner SSE streams reuse one read and coalesce local snapshots', async
   assert.equal(a.at(-1).session.version, 4);
   assert.deepEqual(b, a);
 
+  const owner = snapshot(5, 75_000, 46_000);
+  owner.session.activeDeviceId = 'tab';
+  owner.session.ownerEpoch = 'playing-epoch';
+  owner.devices.push({ id: 'joined', name: 'New tab', platform: 'browser', online: true });
+  source.emit('12', owner);
+  await Promise.resolve();
+  const proof = { deviceId: 'tab', ownerEpoch: 'playing-epoch', observedDeviceIds: ['joined'] };
+  source.emit('12', { ...owner, serverTime: 47_000, session: { ...owner.session, leaseUntil: 76_000 }, ownerPresence: proof });
+  // A normal snapshot can coalesce over the witness within the same lease
+  // bucket. The newer state still carries the witness once delivered.
+  source.emit('12', { ...owner, serverTime: 48_000, session: { ...owner.session, leaseUntil: 77_000 } });
+  t.mock.timers.tick(40);
+  assert.equal(a.at(-1).session.leaseUntil, 77_000);
+  assert.deepEqual(a.at(-1).ownerPresence, proof);
+  assert.deepEqual(b, a);
+  source.emit('12', { ...owner, serverTime: 49_000, session: { ...owner.session, leaseUntil: 78_000 },
+    devices: owner.devices.filter(device => device.id !== 'joined') });
+  t.mock.timers.tick(40);
+  assert.equal(a.at(-1).ownerPresence, undefined, 'removed roster members lose cached proof');
+  const moved = { ...owner, serverTime: 50_000, session: { ...owner.session, version: 6,
+    leaseUntil: 80_000, activeDeviceId: 'joined', ownerEpoch: 'next-epoch' } };
+  source.emit('12', moved);
+  source.emit('12', { ...owner, serverTime: 49_500, session: { ...owner.session, leaseUntil: 79_000 }, ownerPresence: proof });
+  await Promise.resolve();
+  assert.equal(a.at(-1).session.ownerEpoch, 'next-epoch');
+  assert.equal(a.at(-1).ownerPresence, undefined);
+  assert.deepEqual(b, a);
+
   stopA();
   stopB();
   t.mock.timers.tick(20_000);

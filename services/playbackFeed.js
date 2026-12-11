@@ -3,15 +3,17 @@ const { getSnapshot, subscribe } = require('./playback');
 const feeds = new Map();
 const COALESCE_MS = 40;
 const FALLBACK_MS = 10_000;
+const PRESENCE_TTL_MS = 3_000;
 
 function eventKey(snapshot) {
-  const { session, devices, serverTime } = snapshot;
+  const { session, devices, serverTime, ownerPresence } = snapshot;
   const roster = devices
     .map(({ id, name, platform, online }) => [id, name, platform, online])
     .sort(([a], [b]) => a.localeCompare(b));
   return JSON.stringify([
     session.version, session.playing, session.positionAt,
     session.leaseUntil > serverTime, Math.floor((session.leaseUntil ?? 0) / 10_000), roster,
+    ownerPresence ?? null,
   ]);
 }
 
@@ -31,6 +33,7 @@ function isOlder(candidate, current) {
 function createFeed(userId) {
   const listeners = new Set();
   let latest;
+  let presence;
   let lastKey;
   let refreshing = false;
   let invalidated = false;
@@ -44,12 +47,45 @@ function createFeed(userId) {
     refreshTimer = setTimeout(refresh, delay);
   }
 
+  function observePresence(incoming) {
+    const { session, devices, serverTime } = latest;
+    const valid = candidate => candidate && !session.pendingDeviceId && session.leaseUntil > serverTime &&
+      candidate.deviceId === session.activeDeviceId && candidate.ownerEpoch === session.ownerEpoch &&
+      devices.some(device => device.id === candidate.deviceId && device.online);
+    if (!valid(presence)) presence = undefined;
+    if (!valid(incoming.ownerPresence) || serverTime - incoming.serverTime > PRESENCE_TTL_MS) return false;
+
+    const { deviceId, ownerEpoch, observedDeviceIds } = incoming.ownerPresence;
+    presence ??= { deviceId, ownerEpoch, observed: new Map() };
+    const expires = performance.now() + PRESENCE_TTL_MS;
+    for (const id of observedDeviceIds) presence.observed.set(id, expires);
+    return true;
+  }
+
+  function currentFrame() {
+    // A plain snapshot racing a witness may win the coalescing window. Keep
+    // valid witnesses briefly, but never carry them into another owner epoch.
+    const { ownerPresence: _incoming, ...snapshot } = latest;
+    if (presence) {
+      const now = performance.now();
+      const online = new Set(snapshot.devices.filter(device => device.online).map(device => device.id));
+      for (const [id, expires] of presence.observed) {
+        if (expires <= now || !online.has(id)) presence.observed.delete(id);
+      }
+      if (presence.observed.size) snapshot.ownerPresence = {
+        deviceId: presence.deviceId, ownerEpoch: presence.ownerEpoch,
+        observedDeviceIds: [...presence.observed.keys()].sort(),
+      };
+    }
+    const key = eventKey(snapshot);
+    return { key, payload: `event: session\ndata: ${JSON.stringify(snapshot)}\n\n` };
+  }
+
   function deliver() {
     if (closed) return;
-    const key = eventKey(latest);
-    if (key === lastKey) return;
-    lastKey = key;
-    const frame = { key, payload: `event: session\ndata: ${JSON.stringify(latest)}\n\n` };
+    const frame = currentFrame();
+    if (frame.key === lastKey) return;
+    lastKey = frame.key;
     for (const listener of listeners) listener(frame);
   }
 
@@ -73,9 +109,14 @@ function createFeed(userId) {
   }
 
   function accept(snapshot) {
-    if (closed || isOlder(snapshot, latest)) return;
+    if (closed) return;
+    if (isOlder(snapshot, latest)) {
+      if (observePresence(snapshot)) queueDelivery(false);
+      return;
+    }
     const versionChanged = latest && snapshot.session.version !== latest.session.version;
     latest = snapshot;
+    observePresence(snapshot);
     queueDelivery(versionChanged);
     if (!refreshing && !invalidated) schedule(FALLBACK_MS);
   }
@@ -106,7 +147,7 @@ function createFeed(userId) {
   return listener => {
     listeners.add(listener);
     if (latest) {
-      listener({ key: eventKey(latest), payload: `event: session\ndata: ${JSON.stringify(latest)}\n\n` });
+      listener(currentFrame());
     } else if (!refreshing) {
       void refresh();
     }

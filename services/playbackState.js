@@ -116,6 +116,9 @@ function validatePlaybackCommand(command) {
   switch (type) {
     case 'play': {
       const trackId = command.trackId === undefined ? undefined : validateTrackId(command.trackId);
+      if (command.freshStart !== undefined && typeof command.freshStart !== 'boolean') {
+        throw new PlaybackError(400, 'Invalid fresh playback selection');
+      }
       let queue;
       if (command.queue !== undefined) {
         if (!Array.isArray(command.queue) || !command.queue.length || command.queue.length > MAX_QUEUE) {
@@ -124,7 +127,13 @@ function validatePlaybackCommand(command) {
         queue = [...new Set(command.queue.map(validateTrackId))];
         if (trackId && !queue.includes(trackId)) throw new PlaybackError(400, 'Track is not in the queue');
       }
-      return { type, trackId, queue, position: optionalPosition(command.position) };
+      if (command.freshStart && trackId === undefined && queue === undefined) {
+        throw new PlaybackError(400, 'Select a track for a new playback session');
+      }
+      return {
+        type, trackId, queue, position: optionalPosition(command.position),
+        ...(command.freshStart !== undefined && { freshStart: command.freshStart }),
+      };
     }
     case 'pause':
     case 'release':
