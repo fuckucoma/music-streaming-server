@@ -320,6 +320,185 @@ test('linked devices share a queue, receive remote controls and hand off one out
   assert.equal(removedExpired.session.activeDeviceId, null);
   assert.equal(removedExpired.session.leaseUntil, null);
   assert.equal(removedExpired.session.playing, false);
+  assert.equal(removedExpired.session.ownerEpoch, null);
+
+  await t.test('modern connections are tombstoned and owner epochs fence late requests', async () => {
+    const make = name => ({ ...device(name, 'browser'), supportsOwnerEpoch: true });
+    const register = (credentials, status) => api('/playback/devices', { token: browser, body: credentials, status });
+    const detach = (credentials, proof = {}, status) => api('/playback/detach', {
+      token: browser, body: { ...credentials, ...proof }, status,
+    });
+    const send = (credentials, base, details, ownerEpoch, status) => api('/playback/command', {
+      token: browser,
+      body: { ...credentials, expectedVersion: base.session.version, command: details, ownerEpoch },
+      status,
+    });
+    const beat = (credentials, ownerEpoch, report, status) => api('/playback/heartbeat', {
+      token: browser, body: { ...credentials, ownerEpoch, report }, status,
+    });
+    const ack = (credentials, base, ownerEpoch, position, status) => api('/playback/ack', {
+      token: browser, body: { ...credentials, expectedVersion: base.session.version, ownerEpoch, position }, status,
+    });
+
+    const preclosed = make('Unloaded before registration');
+    const preclosedSnap = await detach(preclosed);
+    assert.equal(preclosedSnap.session.version, removedExpired.session.version);
+    assert.equal(preclosedSnap.devices.some(d => d.id === preclosed.deviceId), false);
+    await register(preclosed, 410);
+    await detach({ ...preclosed, deviceKey: randomBytes(32).toString('hex') }, {}, 403);
+
+    const a = make('Page A');
+    const b = make('Page B');
+    const controller = make('Controller');
+    const freshA = await register(a);
+    await register(b);
+    await register(controller);
+    assert.equal(freshA.session.activeDeviceId, null);
+    const onA = await send(a, freshA, { type: 'play', trackId: first, queue: [first, second], position: 11 });
+    const epochA = onA.session.ownerEpoch;
+    assert.equal(onA.session.activeDeviceId, a.deviceId);
+    assert.match(epochA, /^[0-9a-f-]{36}$/);
+
+    const controllerClose = await detach(controller);
+    assert.equal(controllerClose.session.version, onA.session.version);
+    assert.equal(controllerClose.session.leaseUntil, onA.session.leaseUntil);
+    assert.equal(controllerClose.session.ownerEpoch, epochA);
+    assert.equal(controllerClose.devices.some(d => d.id === controller.deviceId), false);
+    await send(controller, onA, { type: 'pause' }, undefined, 410);
+    await beat(controller, undefined, undefined, 410);
+    await register(controller, 410);
+
+    const inFlightController = make('Racing controller');
+    await register(inFlightController);
+    let lateCommand;
+    await prisma.$transaction(async tx => {
+      // Hold the exact row serialize-detach and commands share. Observe the
+      // request blocked at it, then establish a winning close without changing
+      // the public version. A credential check before this lock is insufficient.
+      await tx.$queryRaw`SELECT 1 FROM "PlaybackSession" WHERE "userId" = ${siteProfile.id} FOR UPDATE`;
+      lateCommand = send(inFlightController, onA, { type: 'pause' }, undefined, 410)
+        .then(value => ({ value }), error => ({ error }));
+      let waiting;
+      for (let attempt = 0; attempt < 75; attempt++) {
+        const [row] = await tx.$queryRaw`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_locks
+            WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+          ) AS waiting`;
+        if (row.waiting) { waiting = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.equal(waiting, true, 'controller command read credentials before waiting for the session lock');
+      await tx.playbackDevice.update({
+        where: { userId_id: { userId: siteProfile.id, id: inFlightController.deviceId } },
+        data: { disconnectedAt: new Date() },
+      });
+    });
+    const raced = await lateCommand;
+    if (raced.error) throw raced.error;
+    const afterRace = await api('/playback/session', { token: browser });
+    assert.equal(afterRace.session.version, onA.session.version);
+    assert.equal(afterRace.session.playing, true);
+    assert.equal(afterRace.session.activeDeviceId, a.deviceId);
+
+    const toB = await send(b, onA, { type: 'transfer', targetDeviceId: b.deviceId });
+    await ack(a, toB, null, 17, 409);
+    const onB = await ack(a, toB, epochA, 17);
+    assert.equal(onB.session.activeDeviceId, b.deviceId);
+    assert.notEqual(onB.session.ownerEpoch, epochA);
+    const backToA = await send(a, onB, { type: 'transfer', targetDeviceId: a.deviceId });
+    const againA = await ack(b, backToA, onB.session.ownerEpoch, 19);
+    const epochAgainA = againA.session.ownerEpoch;
+    assert.equal(againA.session.activeDeviceId, a.deviceId);
+    assert.notEqual(epochAgainA, epochA);
+    assert.notEqual(epochAgainA, onB.session.ownerEpoch);
+
+    const sample = { version: againA.session.version, trackId: first, position: 30 };
+    const stale = await beat(a, epochA, sample);
+    assert.equal(stale.session.leaseUntil, againA.session.leaseUntil);
+    assert.equal(stale.session.anchorPosition, 19);
+    const unfenced = await beat(a, null, sample);
+    assert.equal(unfenced.session.leaseUntil, againA.session.leaseUntil);
+    assert.equal(unfenced.session.anchorPosition, 19);
+    const verified = await beat(a, epochAgainA, sample);
+    assert.ok(verified.session.leaseUntil >= againA.session.leaseUntil);
+    assert.equal(verified.session.anchorPosition, 30);
+    await send(a, verified, { type: 'pause' }, epochA, 409);
+
+    // Closing the destination of a pending transfer keeps the current fence
+    // but cannot make the already-stopped source start playing again.
+    const queuedB = await send(b, verified, { type: 'transfer', targetDeviceId: b.deviceId });
+    const canceled = await detach(b, { expectedVersion: queuedB.session.version });
+    assert.equal(canceled.session.pendingDeviceId, null);
+    assert.equal(canceled.session.activeDeviceId, a.deviceId);
+    assert.equal(canceled.session.ownerEpoch, epochAgainA);
+    assert.equal(canceled.session.leaseUntil, queuedB.session.leaseUntil);
+    assert.equal(canceled.session.playing, false);
+    await ack(a, queuedB, epochAgainA, 32, 409);
+    await register(b, 410);
+    const resumed = await send(a, canceled, { type: 'play' }, epochAgainA);
+
+    const c = make('Page C');
+    await register(c);
+    const queuedC = await send(c, resumed, { type: 'transfer', targetDeviceId: c.deviceId });
+    const fastHandoff = await detach(a, { expectedVersion: queuedC.session.version, ownerEpoch: epochAgainA, position: 44 });
+    assert.equal(fastHandoff.session.activeDeviceId, c.deviceId);
+    assert.equal(fastHandoff.session.pendingDeviceId, null);
+    assert.notEqual(fastHandoff.session.ownerEpoch, epochAgainA);
+    assert.equal(fastHandoff.session.anchorPosition, 44);
+    assert.equal(fastHandoff.session.playing, true);
+    assert.deepEqual(fastHandoff.session.queue, [first, second]);
+    const repeatedDetach = await detach(a, { expectedVersion: queuedC.session.version, ownerEpoch: epochAgainA, position: 8 });
+    assert.equal(repeatedDetach.session.version, fastHandoff.session.version);
+    assert.equal(repeatedDetach.session.anchorPosition, 44);
+    await beat(a, epochAgainA, undefined, 410);
+    await register(a, 410);
+
+    const d = make('Reloaded page C');
+    const reload = await register(d);
+    assert.equal(reload.session.activeDeviceId, c.deviceId);
+    assert.equal(reload.session.ownerEpoch, fastHandoff.session.ownerEpoch);
+    // A close for an obsolete epoch must not revoke a newer lease early.
+    const uncertainClose = await detach(c, { expectedVersion: reload.session.version, ownerEpoch: epochAgainA, position: 1 });
+    const age = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+    await prisma.playbackDevice.updateMany({
+      where: { userId: siteProfile.id, id: { in: [preclosed.deviceId, c.deviceId] } },
+      data: { disconnectedAt: age },
+    });
+    const afterMaintenance = await register(make('Registration maintenance'));
+    assert.equal(afterMaintenance.session.version, uncertainClose.session.version);
+    assert.equal(afterMaintenance.session.ownerEpoch, reload.session.ownerEpoch);
+    assert.equal(await prisma.playbackDevice.findUnique({
+      where: { userId_id: { userId: siteProfile.id, id: preclosed.deviceId } },
+    }), null, 'expired tombstones do not grow the visible roster or DB forever');
+    assert.ok(await prisma.playbackDevice.findUnique({
+      where: { userId_id: { userId: siteProfile.id, id: c.deviceId } },
+    }), 'the current lease holder is protected from cleanup');
+    assert.equal(uncertainClose.session.leaseUntil, reload.session.leaseUntil);
+    assert.equal(uncertainClose.session.ownerEpoch, reload.session.ownerEpoch);
+    assert.equal(uncertainClose.session.anchorPosition, 44);
+    await prisma.playbackSession.update({
+      where: { userId: siteProfile.id }, data: { leaseUntil: new Date(Date.now() - 1_000) },
+    });
+    const expired = await beat(d);
+    assert.equal(expired.session.playing, false);
+    assert.equal(expired.session.activeDeviceId, c.deviceId);
+    const selected = await send(d, expired, { type: 'next' });
+    assert.equal(selected.session.activeDeviceId, null);
+    assert.equal(selected.session.ownerEpoch, null);
+    assert.equal(selected.session.playing, false);
+    const restarted = await send(d, selected, { type: 'play' });
+    assert.equal(restarted.session.activeDeviceId, d.deviceId);
+    assert.equal(restarted.session.playing, true);
+    assert.notEqual(restarted.session.ownerEpoch, reload.session.ownerEpoch);
+    const closed = await detach(d, { expectedVersion: restarted.session.version, ownerEpoch: restarted.session.ownerEpoch, position: 22 });
+    assert.equal(closed.session.activeDeviceId, null);
+    assert.equal(closed.session.ownerEpoch, null);
+    assert.equal(closed.session.leaseUntil, null);
+    assert.equal(closed.session.playing, false);
+    assert.equal(closed.session.anchorPosition, 22);
+    assert.deepEqual(closed.session.queue, [first, second]);
+  });
 });
 
 function signedTelegramLaunch(id) {

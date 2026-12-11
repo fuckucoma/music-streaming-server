@@ -5,7 +5,7 @@ const prisma = require('../lib/prisma');
 const {
   ONLINE_MS, PlaybackError, emptySession, hasLiveLease, leaseDeadline, boundedPosition,
   projectedPosition, presentSession, optionalPosition, validatePlaybackCommand, validateDeviceId,
-  validatePositionReport, positionReportChanges, shuffledOrder, navigationCandidates,
+  validatePositionReport, positionReportChanges, shuffledOrder, navigationCandidates, validateOwnerEpoch,
 } = require('./playbackState');
 
 const MAX_DEVICES = 20;
@@ -69,7 +69,7 @@ function expectedVersion(body) {
 }
 
 function isOnline(device, now) {
-  return Boolean(device && now.getTime() - device.lastSeenAt.getTime() < ONLINE_MS);
+  return Boolean(device && !device.disconnectedAt && now.getTime() - device.lastSeenAt.getTime() < ONLINE_MS);
 }
 
 async function lockSession(db, userId) {
@@ -86,7 +86,7 @@ async function getSnapshot(userId) {
       FROM (
         SELECT id, name, platform, (EXTRACT(EPOCH FROM "lastSeenAt") * 1000)::bigint AS "lastSeenAt"
         FROM "PlaybackDevice"
-        WHERE "userId" = ${userId}
+        WHERE "userId" = ${userId} AND "disconnectedAt" IS NULL
         ORDER BY "lastSeenAt" DESC, id
         LIMIT ${MAX_DEVICES}
       ) device
@@ -111,29 +111,41 @@ async function registerDevice(userId, body) {
     throw new PlaybackError(400, 'Invalid device name');
   }
   if (!platforms.has(body.platform)) throw new PlaybackError(400, 'Invalid device platform');
+  if (body.supportsOwnerEpoch !== undefined && typeof body.supportsOwnerEpoch !== 'boolean') {
+    throw new PlaybackError(400, 'Invalid owner epoch support');
+  }
 
   await prisma.$transaction(async tx => {
     // Serialize registration and eviction for this owner to enforce the roster cap.
     const owners = await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`;
     if (!owners.length) throw new PlaybackError(401, 'Account no longer exists');
+    const currentSession = await lockSession(tx, userId);
     const now = await databaseTime(tx);
     const where = deviceWhere(userId, credentials.id);
     const device = await tx.playbackDevice.findUnique({ where });
-    const data = { name, platform: body.platform, lastSeenAt: now };
+    const data = { name, platform: body.platform, lastSeenAt: now, supportsOwnerEpoch: body.supportsOwnerEpoch === true };
     if (device) {
       if (!matchesDevice(device, credentials)) throw new PlaybackError(403, 'Device credentials do not match');
-      await tx.playbackDevice.update({ where, data });
+      if (device.disconnectedAt) throw new PlaybackError(410, 'Playback connection is detached');
+      await tx.playbackDevice.update({ where, data: { ...data, supportsOwnerEpoch: device.supportsOwnerEpoch || data.supportsOwnerEpoch } });
       return;
     }
 
-    const session = await lockSession(tx, userId) ?? await tx.playbackSession.create({ data: { userId } });
+    const session = currentSession ?? await tx.playbackSession.create({ data: { userId } });
     const protectedIds = [session.activeDeviceId, session.pendingDeviceId].filter(Boolean);
-    const eligible = { userId, id: { notIn: protectedIds } };
+    const cutoff = new Date(now.getTime() - DEVICE_RETENTION_MS);
+    const unprotected = { userId, id: { notIn: protectedIds } };
+    // Hidden tombstones fence late requests for the full retention window,
+    // but do not accumulate indefinitely as connections are replaced.
+    await tx.playbackDevice.deleteMany({
+      where: { ...unprotected, disconnectedAt: { lt: cutoff } },
+    });
+    const eligible = { ...unprotected, disconnectedAt: null };
     const pruned = await tx.playbackDevice.deleteMany({
-      where: { ...eligible, lastSeenAt: { lt: new Date(now.getTime() - DEVICE_RETENTION_MS) } },
+      where: { ...eligible, lastSeenAt: { lt: cutoff } },
     });
     let evicted = false;
-    if (await tx.playbackDevice.count({ where: { userId } }) >= MAX_DEVICES) {
+    if (await tx.playbackDevice.count({ where: { userId, disconnectedAt: null } }) >= MAX_DEVICES) {
       const offline = { ...eligible, lastSeenAt: { lt: new Date(now.getTime() - ONLINE_MS) } };
       const oldest = await tx.playbackDevice.findFirst({ where: offline, orderBy: { lastSeenAt: 'asc' } });
       if (!oldest) throw new PlaybackError(409, 'Too many playback devices are online');
@@ -155,7 +167,7 @@ async function removeDevice(userId, targetDeviceId) {
     const session = await lockSession(tx, userId);
     const now = await databaseTime(tx);
     const device = await tx.playbackDevice.findUnique({ where: deviceWhere(userId, id) });
-    if (!device) throw new PlaybackError(404, 'Playback device not found');
+    if (!device || device.disconnectedAt) throw new PlaybackError(404, 'Playback device not found');
     if (isOnline(device, now)) throw new PlaybackError(409, 'Only offline devices can be removed');
     const wasActive = session?.activeDeviceId === id;
     const wasPending = session?.pendingDeviceId === id;
@@ -164,13 +176,13 @@ async function removeDevice(userId, targetDeviceId) {
     }
 
     const result = await tx.playbackDevice.deleteMany({
-      where: { userId, id, lastSeenAt: { lte: new Date(now.getTime() - ONLINE_MS) } },
+      where: { userId, id, disconnectedAt: null, lastSeenAt: { lte: new Date(now.getTime() - ONLINE_MS) } },
     });
     if (!result.count) throw new PlaybackError(409, 'Playback device came online');
     if (session) {
       const data = { version: { increment: 1 } };
       if (wasActive) Object.assign(data, {
-        activeDeviceId: null, leaseUntil: null, position: projectedPosition(session, now),
+        activeDeviceId: null, ownerEpoch: null, leaseUntil: null, position: projectedPosition(session, now),
         positionAt: now, playing: false, timelineRevision: randomUUID(),
       });
       if (wasPending) Object.assign(data, { pendingDeviceId: null, handoffResume: false });
@@ -180,70 +192,163 @@ async function removeDevice(userId, targetDeviceId) {
   return changedSnapshot(userId);
 }
 
+async function detachDevice(userId, body) {
+  const credentials = deviceCredentials(body);
+  const epoch = validateOwnerEpoch(body.ownerEpoch);
+  const version = body.expectedVersion === undefined ? undefined : expectedVersion(body);
+  const reported = optionalPosition(body.position);
+  await prisma.$transaction(async tx => {
+    // Registration and detach share the account lock so an unload that wins
+    // the race with registration can still leave a tombstone.
+    const owners = await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`;
+    if (!owners.length) throw new PlaybackError(401, 'Account no longer exists');
+    const session = await lockSession(tx, userId);
+    const now = await databaseTime(tx);
+    const where = deviceWhere(userId, credentials.id);
+    const device = await tx.playbackDevice.findUnique({ where });
+    if (!device) {
+      await tx.playbackDevice.create({ data: {
+        ...credentials, userId, name: 'Detached connection', platform: 'browser',
+        lastSeenAt: now, disconnectedAt: now, supportsOwnerEpoch: true,
+      } });
+      return;
+    }
+    if (!matchesDevice(device, credentials)) throw new PlaybackError(403, 'Device credentials do not match');
+    if (device.disconnectedAt) return;
+    await tx.playbackDevice.update({ where, data: { disconnectedAt: now } });
+    if (!session) return;
+    let changes;
+    if (session.pendingDeviceId === credentials.id) {
+      // The outgoing device may already have stopped while sending its ACK.
+      // Keep its lease fence but don't spontaneously resume the audio.
+      changes = {
+        pendingDeviceId: null, handoffResume: false, playing: false,
+        position: projectedPosition(session, now), positionAt: now, timelineRevision: randomUUID(),
+      };
+    } else if (session.activeDeviceId === credentials.id &&
+        (session.ownerEpoch ? epoch === session.ownerEpoch : !hasLiveLease(session, now))) {
+      // Only a close for this ownership epoch proves the current output stopped.
+      const position = epoch && version === session.version ? reported : undefined;
+      const target = session.pendingDeviceId
+        ? await tx.playbackDevice.findUnique({ where: deviceWhere(userId, session.pendingDeviceId) })
+        : undefined;
+      changes = isOnline(target, now) ? finishHandoff(session, now, position) : {
+        activeDeviceId: null, ownerEpoch: null, pendingDeviceId: null,
+        leaseUntil: null, handoffResume: false, playing: false,
+        position: boundedPosition(position ?? projectedPosition(session, now), session.duration),
+        positionAt: now, timelineRevision: randomUUID(),
+      };
+    }
+    if (changes) await tx.playbackSession.update({
+      where: { userId }, data: { ...changes, version: { increment: 1 } },
+    });
+  }, WRITE_TRANSACTION_OPTIONS);
+  return changedSnapshot(userId);
+}
+
+function requireConnectedActor(device, credentials) {
+  if (!matchesDevice(device, credentials)) throw new PlaybackError(403, 'Unknown playback device');
+  if (device.disconnectedAt) throw new PlaybackError(410, 'Playback connection is detached');
+}
+
+function hasCurrentOwnerEpoch(actor, session, epoch) {
+  return !actor.supportsOwnerEpoch || (session.ownerEpoch != null && epoch === session.ownerEpoch);
+}
+
 async function readDeviceSession(userId, body, touch = false) {
   const credentials = deviceCredentials(body);
   const where = deviceWhere(userId, credentials.id);
   const [row] = await prisma.$queryRaw`
-    SELECT session.*, device."keyHash", device."lastSeenAt", clock_timestamp() AS "now"
+    SELECT session.*, device."keyHash", device."lastSeenAt", device."disconnectedAt", clock_timestamp() AS "now"
     FROM "PlaybackDevice" device
     LEFT JOIN "PlaybackSession" session ON session."userId" = device."userId"
     WHERE device."userId" = ${userId} AND device.id = ${credentials.id}::uuid`;
-  if (!matchesDevice(row, credentials)) throw new PlaybackError(403, 'Unknown playback device');
+  requireConnectedActor(row, credentials);
   if (touch && row.now.getTime() - row.lastSeenAt.getTime() >= PRESENCE_WRITE_INTERVAL) {
     const touched = await prisma.playbackDevice.updateMany({
-      where: { userId, id: credentials.id, keyHash: credentials.keyHash, lastSeenAt: { lt: row.now } },
+      where: { userId, id: credentials.id, keyHash: credentials.keyHash, disconnectedAt: null, lastSeenAt: { lt: row.now } },
       data: { lastSeenAt: row.now },
     });
     if (!touched.count) {
       const current = await prisma.playbackDevice.findUnique({ where });
-      if (!matchesDevice(current, credentials)) throw new PlaybackError(403, 'Unknown playback device');
+      requireConnectedActor(current, credentials);
     }
     // A competing presence write may have held a row lock. Sample the timeline again.
-    return { deviceId: credentials.id };
+    return { credentials };
   }
-  return { deviceId: credentials.id, session: row };
+  return { credentials, session: row };
 }
 
-async function mutateSession(userId, initialSession, version, transition, lockTracks = false) {
+function sessionUnchanged(a, b) {
+  return a.version === b.version && a.ownerEpoch === b.ownerEpoch &&
+    a.leaseUntil?.getTime() === b.leaseUntil?.getTime() &&
+    a.position === b.position && a.positionAt.getTime() === b.positionAt.getTime();
+}
+
+function checkSession(session, version) {
+  if (session?.userId == null) throw new PlaybackError(403, 'No registered playback session');
+  if (version !== undefined && session.version !== version) throw new PlaybackError(409, 'Playback session changed');
+}
+
+async function readActor(db, userId, credentials) {
+  const [actor] = await db.$queryRaw`
+    SELECT "keyHash", "disconnectedAt", "supportsOwnerEpoch", clock_timestamp() AS "now"
+    FROM "PlaybackDevice" WHERE "userId" = ${userId} AND id = ${credentials.id}::uuid`;
+  requireConnectedActor(actor, credentials);
+  return actor;
+}
+
+async function mutateSession(userId, credentials, initialSession, version, transition, lockTracks = false) {
   for (let attempt = 0; attempt < 5; attempt++) {
-    const update = async db => {
-      // The write predicate validates the initial read even when the catalog transaction starts later.
-      let session = attempt === 0 ? initialSession : undefined;
-      if (!session) {
-        [session] = await db.$queryRaw`
-          SELECT *, clock_timestamp() AS "now" FROM "PlaybackSession" WHERE "userId" = ${userId}`;
+    const updated = await prisma.$transaction(async db => {
+      let before;
+      let mutation;
+      let actor;
+      if (lockTracks) {
+        // Catalog deletion locks tracks before the playback row. Preserve that
+        // order for track-selection commands, then recheck the inputs below.
+        before = attempt === 0 ? initialSession : undefined;
+        if (!before) {
+          [before] = await db.$queryRaw`
+            SELECT *, clock_timestamp() AS "now" FROM "PlaybackSession" WHERE "userId" = ${userId}`;
+        }
+        checkSession(before, version);
+        actor = await readActor(db, userId, credentials);
+        mutation = await transition(before, actor.now, db, actor);
       }
-      if (session?.userId == null) throw new PlaybackError(403, 'No registered playback session');
-      if (version !== undefined && session.version !== version) {
-        throw new PlaybackError(409, 'Playback session changed');
+      const session = await lockSession(db, userId);
+      checkSession(session, version);
+      // A detached controller need not change session version. The credential
+      // check AFTER taking the same row lock as detach fences its in-flight writes.
+      const current = await readActor(db, userId, credentials);
+      if (lockTracks) {
+        if (!sessionUnchanged(before, session) || current.supportsOwnerEpoch !== actor.supportsOwnerEpoch ||
+            hasLiveLease(before, actor.now) !== hasLiveLease(session, current.now)) return false;
+      } else {
+        mutation = await transition(session, current.now, db, current);
       }
-      const mutation = await transition(session, session.now, db);
       if (!mutation) return true;
       const { changes, extendOnly } = mutation;
-      const result = await db.playbackSession.updateMany({
-        // Heartbeats can renew a permit without changing version.
-        where: {
-          userId, version: session.version, leaseUntil: session.leaseUntil,
-          position: session.position, positionAt: session.positionAt,
-        },
-        data: extendOnly ? changes : { ...changes, version: { increment: 1 } },
+      await db.playbackSession.update({
+        where: { userId }, data: extendOnly ? changes : { ...changes, version: { increment: 1 } },
       });
-      return result.count === 1;
-    };
-    if (lockTracks ? await prisma.$transaction(update, WRITE_TRANSACTION_OPTIONS) : await update(prisma)) return;
+      return true;
+    }, WRITE_TRANSACTION_OPTIONS);
+    if (updated) return;
   }
   throw new PlaybackError(409, 'Playback session changed');
 }
 
 function claim(session, now, deviceId) {
   if (hasLiveLease(session, now)) return {};
-  return { activeDeviceId: deviceId, pendingDeviceId: null, handoffResume: false, leaseUntil: leaseDeadline(now) };
+  return { activeDeviceId: deviceId, ownerEpoch: randomUUID(), pendingDeviceId: null, handoffResume: false, leaseUntil: leaseDeadline(now) };
 }
 
 function finishHandoff(session, now, position) {
   return {
     timelineRevision: randomUUID(),
     activeDeviceId: session.pendingDeviceId,
+    ownerEpoch: randomUUID(),
     pendingDeviceId: null,
     leaseUntil: leaseDeadline(now),
     handoffResume: false,
@@ -254,14 +359,16 @@ function finishHandoff(session, now, position) {
 }
 
 async function heartbeat(userId, body) {
-  const { deviceId, session: initialSession } = await readDeviceSession(userId, body, true);
+  const { credentials, session: initialSession } = await readDeviceSession(userId, body, true);
+  const deviceId = credentials.id;
+  const epoch = validateOwnerEpoch(body.ownerEpoch);
   const report = validatePositionReport(body.report);
-  await mutateSession(userId, initialSession, undefined, (session, now) => {
+  await mutateSession(userId, credentials, initialSession, undefined, (session, now, _db, actor) => {
     const live = hasLiveLease(session, now);
     if (!live && session.pendingDeviceId === deviceId) {
       return { changes: finishHandoff(session, now) };
     }
-    if (live && session.activeDeviceId === deviceId && !session.pendingDeviceId) {
+    if (live && session.activeDeviceId === deviceId && !session.pendingDeviceId && hasCurrentOwnerEpoch(actor, session, epoch)) {
       const deadline = leaseDeadline(now);
       const changes = { leaseUntil: deadline > session.leaseUntil ? deadline : session.leaseUntil };
       return { changes: { ...changes, ...positionReportChanges(session, now, report) }, extendOnly: true };
@@ -296,12 +403,21 @@ async function heartbeat(userId, body) {
 }
 
 async function acknowledge(userId, body) {
-  const { deviceId, session: initialSession } = await readDeviceSession(userId, body);
+  const { credentials, session: initialSession } = await readDeviceSession(userId, body);
   const version = expectedVersion(body);
+  const epoch = validateOwnerEpoch(body.ownerEpoch);
   const position = optionalPosition(body.position);
-  await mutateSession(userId, initialSession, version, (session, now) => {
-    if (session.activeDeviceId !== deviceId) throw new PlaybackError(403, 'Only the outgoing device may acknowledge');
+  await mutateSession(userId, credentials, initialSession, version, async (session, now, db, actor) => {
+    if (session.activeDeviceId !== credentials.id) throw new PlaybackError(403, 'Only the outgoing device may acknowledge');
+    if (!hasCurrentOwnerEpoch(actor, session, epoch)) throw new PlaybackError(409, 'Playback ownership changed');
     if (!session.pendingDeviceId) throw new PlaybackError(409, 'No pending handoff');
+    const target = await db.playbackDevice.findUnique({ where: deviceWhere(userId, session.pendingDeviceId) });
+    if (!isOnline(target, now)) {
+      return { changes: {
+        pendingDeviceId: null, handoffResume: false, playing: false, timelineRevision: randomUUID(),
+        position: boundedPosition(position ?? projectedPosition(session, now), session.duration), positionAt: now,
+      } };
+    }
     return { changes: finishHandoff(session, now, position) };
   });
   return changedSnapshot(userId);
@@ -352,7 +468,7 @@ async function playChanges(db, session, now, deviceId, command) {
   };
 }
 
-async function navigationChanges(db, session, now, deviceId, command) {
+async function navigationChanges(db, session, now, deviceId, command, canClaimByNavigation) {
   const fromEnded = command.type === 'ended';
   const position = projectedPosition(session, now);
   const live = hasLiveLease(session, now);
@@ -383,19 +499,22 @@ async function navigationChanges(db, session, now, deviceId, command) {
     return { playing: live && session.playing, position: 0, positionAt: now, timelineRevision: randomUUID() };
   }
   return {
-    ...claim(session, now, deviceId), trackId, duration: tracks.get(trackId).duration,
-    queueIndex: index, playing: true, position: 0, positionAt: now, timelineRevision: randomUUID(),
+    ...(canClaimByNavigation || live ? claim(session, now, deviceId) : {
+      activeDeviceId: null, ownerEpoch: null, leaseUntil: null,
+    }),
+    trackId, duration: tracks.get(trackId).duration, queueIndex: index,
+    playing: live || canClaimByNavigation, position: 0, positionAt: now, timelineRevision: randomUUID(),
   };
 }
 
-async function transferChanges(userId, session, now, targetDeviceId) {
+async function transferChanges(db, userId, session, now, targetDeviceId) {
   const live = hasLiveLease(session, now);
   if (live && targetDeviceId === session.pendingDeviceId) return null;
   if (live && session.pendingDeviceId) throw new PlaybackError(409, 'Handoff is already pending');
   if (live && targetDeviceId === session.activeDeviceId) return null;
 
-  const target = await prisma.playbackDevice.findUnique({ where: deviceWhere(userId, targetDeviceId) });
-  if (!target) throw new PlaybackError(403, 'Unknown handoff target');
+  const target = await db.playbackDevice.findUnique({ where: deviceWhere(userId, targetDeviceId) });
+  if (!target || target.disconnectedAt) throw new PlaybackError(403, 'Unknown handoff target');
   if (!isOnline(target, now)) throw new PlaybackError(409, 'Handoff device is offline');
   if (live) return { pendingDeviceId: targetDeviceId, handoffResume: session.playing };
 
@@ -406,15 +525,15 @@ async function transferChanges(userId, session, now, targetDeviceId) {
   }, now);
 }
 
-async function commandChanges(db, userId, session, now, deviceId, command) {
-  if (command.type === 'transfer') return transferChanges(userId, session, now, command.targetDeviceId);
+async function commandChanges(db, userId, session, now, deviceId, command, actor) {
+  if (command.type === 'transfer') return transferChanges(db, userId, session, now, command.targetDeviceId);
 
   const live = hasLiveLease(session, now);
   if (session.pendingDeviceId && (live || command.type !== 'play')) {
     throw new PlaybackError(409, 'Handoff is pending');
   }
   if (session.pendingDeviceId && deviceId !== session.pendingDeviceId) {
-    const target = await prisma.playbackDevice.findUnique({ where: deviceWhere(userId, session.pendingDeviceId) });
+    const target = await db.playbackDevice.findUnique({ where: deviceWhere(userId, session.pendingDeviceId) });
     if (isOnline(target, now)) throw new PlaybackError(409, 'Handoff is pending');
   }
 
@@ -428,7 +547,7 @@ async function commandChanges(db, userId, session, now, deviceId, command) {
       }
       const reported = session.activeDeviceId === deviceId ? command.position : undefined;
       const position = boundedPosition(reported ?? projectedPosition(session, now), session.duration);
-      const released = command.type === 'release' ? { activeDeviceId: null, leaseUntil: null } : {};
+      const released = command.type === 'release' ? { activeDeviceId: null, ownerEpoch: null, leaseUntil: null } : {};
       return { ...released, playing: false, position, positionAt: now };
     }
     case 'seek':
@@ -443,7 +562,7 @@ async function commandChanges(db, userId, session, now, deviceId, command) {
     case 'next':
     case 'previous':
     case 'ended':
-      return navigationChanges(db, session, now, deviceId, command);
+      return navigationChanges(db, session, now, deviceId, command, !actor.supportsOwnerEpoch);
     case 'setShuffle':
       if (session.shuffle === command.shuffle) return null;
       return { shuffle: command.shuffle, shuffleOrder: command.shuffle ? shuffledOrder(session.queue, session.queueIndex) : [] };
@@ -453,18 +572,22 @@ async function commandChanges(db, userId, session, now, deviceId, command) {
 }
 
 async function applyCommand(userId, body) {
-  const { deviceId, session: initialSession } = await readDeviceSession(userId, body, true);
+  const { credentials, session: initialSession } = await readDeviceSession(userId, body, true);
   const version = expectedVersion(body);
+  const epoch = validateOwnerEpoch(body.ownerEpoch);
   const command = validatePlaybackCommand(body.command);
   const lockTracks = ['play', 'next', 'previous', 'ended'].includes(command.type);
-  await mutateSession(userId, initialSession, version, async (session, now, db) => {
-    const changes = await commandChanges(db, userId, session, now, deviceId, command);
+  await mutateSession(userId, credentials, initialSession, version, async (session, now, db, actor) => {
+    const own = session.activeDeviceId === credentials.id;
+    if (own && (hasLiveLease(session, now) || command.type === 'release' || command.type === 'ended') &&
+        !hasCurrentOwnerEpoch(actor, session, epoch)) throw new PlaybackError(409, 'Playback ownership changed');
+    const changes = await commandChanges(db, userId, session, now, credentials.id, command, actor);
     return changes ? { changes } : null;
   }, lockTracks);
   return changedSnapshot(userId);
 }
 
 module.exports = {
-  getSnapshot, registerDevice, removeDevice, heartbeat, acknowledge, applyCommand, subscribe,
+  getSnapshot, registerDevice, removeDevice, detachDevice, heartbeat, acknowledge, applyCommand, subscribe,
   publishPlaybackChange, PlaybackError,
 };

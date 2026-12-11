@@ -15,7 +15,7 @@ class PlaybackError extends Error {
 }
 
 const emptySession = {
-  version: 0, timelineRevision: null, activeDeviceId: null, pendingDeviceId: null, leaseUntil: null,
+  version: 0, timelineRevision: null, ownerEpoch: null, activeDeviceId: null, pendingDeviceId: null, leaseUntil: null,
   handoffResume: false, trackId: null, duration: null, queue: [], queueIndex: -1,
   shuffleOrder: [], playing: false, position: 0, positionAt: new Date(0), shuffle: false,
   repeat: 'none',
@@ -48,6 +48,7 @@ function presentSession(session, now) {
   return {
     version: session.version,
     timelineRevision: session.timelineRevision,
+    ownerEpoch: session.ownerEpoch ?? null,
     activeDeviceId: session.activeDeviceId,
     pendingDeviceId: session.pendingDeviceId,
     leaseUntil: session.leaseUntil?.getTime() ?? null,
@@ -163,6 +164,10 @@ function validateUuid(value, message) {
   return value.toLowerCase();
 }
 
+function validateOwnerEpoch(value) {
+  return value == null ? value : validateUuid(value, 'Invalid owner epoch');
+}
+
 function validateDeviceId(value) {
   return validateUuid(value, 'Invalid device ID');
 }
@@ -190,5 +195,5 @@ function navigationCandidates(session, direction, fromEnded) {
 module.exports = {
   LEASE_MS, ONLINE_MS, PlaybackError, emptySession, hasLiveLease, leaseDeadline, boundedPosition,
   projectedPosition, presentSession, optionalPosition, validatePlaybackCommand, validateDeviceId,
-  validatePositionReport, positionReportChanges, shuffledOrder, navigationCandidates,
+  validatePositionReport, positionReportChanges, shuffledOrder, navigationCandidates, validateOwnerEpoch,
 };

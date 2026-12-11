@@ -1,7 +1,7 @@
 const express = require('express');
 const { authenticateToken, readAuthenticatedUser } = require('../middlewares/auth');
 const {
-  getSnapshot, registerDevice, removeDevice, heartbeat, acknowledge, applyCommand, PlaybackError,
+  getSnapshot, registerDevice, removeDevice, detachDevice, heartbeat, acknowledge, applyCommand, PlaybackError,
 } = require('../services/playback');
 const { watchPlayback } = require('../services/playbackFeed');
 
@@ -40,6 +40,7 @@ function playbackEndpoint(handler) {
 router.get('/session', playbackEndpoint(getSnapshot));
 router.post('/devices', playbackEndpoint(registerDevice));
 router.delete('/devices/:deviceId', playbackEndpoint((userId, body, params) => removeDevice(userId, params.deviceId)));
+router.post('/detach', playbackEndpoint(detachDevice));
 router.post('/heartbeat', playbackEndpoint(heartbeat));
 router.post('/ack', playbackEndpoint(acknowledge));
 router.post('/command', playbackEndpoint(applyCommand));

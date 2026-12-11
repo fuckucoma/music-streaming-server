@@ -35,6 +35,10 @@ To connect an existing site login to Telegram, create a one-time code from the p
 
 The `/playback` API stores a versioned session per user and treats each open page as a playback device. The authenticated event stream sends updates to that user's devices. Devices can control the queue from any connected page. One device holds the audio lease at a time. Handoff pauses the outgoing device before granting the new lease and falls back to expiry when the outgoing device loses its connection.
 
+The session version orders commands; the timeline revision marks deliberate position changes. A separate owner epoch is granted with each lease. New clients echo that epoch for owner operations, so requests sent under an earlier permit cannot prolong the new permit. A closing page stops its audio before sending its best-effort detach, which removes the connection from the live roster and, for the current owner, saves the matching position. A disconnected connection cannot be reused while its tombstone is retained. The time-limited lease remains the fallback if the browser cannot send detach.
+
+Apply migrations (including `20261211200000_playback_connection_fences`) and regenerate Prisma Client before deploying the updated API, then deploy the frontend. Older clients keep working as legacy connections; a client registered with epoch support cannot downgrade that connection. Live commands still commit atomically to PostgreSQL over the existing authenticated HTTP/SSE transport.
+
 Apply pending Prisma migrations before serving a new version. The account-link, authentication-session, playback-session and device tables restrict direct reads from browser roles. The catalog uses Supabase Realtime. Playback events use authenticated HTTP streaming through Express. Keep response buffering disabled on any proxy in front of `/playback/events`.
 
 Set `TEST_DATABASE_URL` to a migrated disposable PostgreSQL database before running `npm test` to include all integration tests. The backend GitHub Actions workflow provisions and migrates a PostgreSQL service before running the suite.

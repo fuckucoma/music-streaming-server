@@ -84,6 +84,7 @@ model PlaybackSession {
   user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   version         Int       @default(0)
   timelineRevision String?  @db.Uuid
+  ownerEpoch      String?   @db.Uuid
   activeDeviceId  String?   @db.Uuid
   pendingDeviceId String?   @db.Uuid
   leaseUntil      DateTime?
@@ -111,6 +112,8 @@ model PlaybackDevice {
   name       String
   platform   String
   lastSeenAt DateTime @default(now())
+  disconnectedAt DateTime?
+  supportsOwnerEpoch Boolean @default(false)
 
   @@id([userId, id])
   @@index([userId, lastSeenAt])
