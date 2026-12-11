@@ -366,7 +366,7 @@ async function navigationChanges(db, session, now, deviceId, command) {
   if (fromEnded && session.repeat === 'one') {
     return { playing: true, position: 0, positionAt: now, timelineRevision: randomUUID() };
   }
-  if (command.type === 'previous' && position > 3) {
+  if (command.type === 'previous' && !command.skipRestart && position > 3) {
     return { playing: live && session.playing, position: 0, positionAt: now, timelineRevision: randomUUID() };
   }
 
@@ -377,6 +377,11 @@ async function navigationChanges(db, session, now, deviceId, command) {
     return { playing: false, position: fromEnded ? session.duration ?? position : position, positionAt: now };
   }
   const trackId = session.queue[index];
+  if (command.type === 'previous' && command.skipRestart && trackId === session.trackId) {
+    // At the start of the queue, Previous restarts in place without resuming
+    // a paused session or changing the output device.
+    return { playing: live && session.playing, position: 0, positionAt: now, timelineRevision: randomUUID() };
+  }
   return {
     ...claim(session, now, deviceId), trackId, duration: tracks.get(trackId).duration,
     queueIndex: index, playing: true, position: 0, positionAt: now, timelineRevision: randomUUID(),

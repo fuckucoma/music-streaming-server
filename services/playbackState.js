@@ -56,6 +56,7 @@ function presentSession(session, now) {
     queue: session.queue,
     queueIndex: session.queueIndex,
     nextTrackId,
+    previousTrackId: session.queue[navigationCandidates(session, 'previous', false)[0]] ?? null,
     endedTrackId,
     playing: !session.pendingDeviceId && hasLiveLease(session, now) && session.playing,
     position: projectedPosition(session, now),
@@ -134,8 +135,12 @@ function validatePlaybackCommand(command) {
       return { type, position, seekId };
     }
     case 'next':
-    case 'previous':
       return { type };
+    case 'previous':
+      if (command.skipRestart !== undefined && typeof command.skipRestart !== 'boolean') {
+        throw new PlaybackError(400, 'Invalid previous command');
+      }
+      return { type, ...(command.skipRestart !== undefined && { skipRestart: command.skipRestart }) };
     case 'ended':
       return { type, trackId: command.trackId === undefined ? undefined : validateTrackId(command.trackId) };
     case 'setShuffle':

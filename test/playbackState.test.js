@@ -47,6 +47,9 @@ test('natural end respects saved shuffle order and repeats only in repeat-all mo
   assert.equal(presentSession({ ...shuffled, queueIndex: 0 }, start).endedTrackId, 14);
   assert.equal(presentSession(shuffled, start).endedTrackId, null);
   assert.equal(presentSession(shuffled, start).nextTrackId, 12);
+  assert.equal(presentSession(shuffled, start).previousTrackId, 14);
+  assert.equal(presentSession({ ...shuffled, queueIndex: 0 }, start).previousTrackId, 12);
+  assert.equal(presentSession(emptySession, start).previousTrackId, null);
   assert.equal(presentSession({ ...shuffled, repeat: 'all' }, start).endedTrackId, 12);
   assert.equal(presentSession({ ...shuffled, trackId: 13, repeat: 'one' }, start).endedTrackId, 13);
   const order = shuffledOrder(shuffled.queue, 1);
@@ -57,6 +60,12 @@ test('natural end respects saved shuffle order and repeats only in repeat-all mo
 test('commands and heartbeat reports reject invalid media and versions', () => {
   assert.deepEqual(validatePlaybackCommand({ type: 'play', trackId: 12, queue: [12, 12, 13] }).queue, [12, 13]);
   assert.throws(() => validatePlaybackCommand({ type: 'play', trackId: 12, queue: [13] }), PlaybackError);
+  assert.deepEqual(validatePlaybackCommand({ type: 'previous' }), { type: 'previous' });
+  assert.deepEqual(validatePlaybackCommand({ type: 'previous', skipRestart: false }),
+    { type: 'previous', skipRestart: false });
+  assert.deepEqual(validatePlaybackCommand({ type: 'previous', skipRestart: true }),
+    { type: 'previous', skipRestart: true });
+  assert.throws(() => validatePlaybackCommand({ type: 'previous', skipRestart: 'true' }), PlaybackError);
   assert.throws(() => validatePlaybackCommand({ type: 'seek', position: -1 }), PlaybackError);
   assert.throws(() => validatePlaybackCommand({ type: 'seek', position: 12, seekId: 'invalid' }), PlaybackError);
   const seekId = '7cbadac1-fdcb-4167-a3f9-9a568fe254ba';

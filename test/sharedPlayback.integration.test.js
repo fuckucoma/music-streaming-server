@@ -190,7 +190,32 @@ test('linked devices share a queue, receive remote controls and hand off one out
   assert.equal(restarted.session.nextTrackId, second);
   assert.ok(restarted.session.position < 3);
   assert.notEqual(restarted.session.timelineRevision, seekId);
-  const next = await command(telegram, phone, restarted.session.version, { type: 'next' });
+  assert.equal(restarted.session.previousTrackId, first);
+  const secondOnDesktop = await command(telegram, phone, restarted.session.version, { type: 'next' });
+  assert.equal(secondOnDesktop.session.previousTrackId, first);
+  assert.equal(secondOnDesktop.session.shuffle, true);
+  const secondAtThirty = await command(telegram, phone, secondOnDesktop.session.version, { type: 'seek', position: 30 });
+  const legacyPrevious = await command(telegram, phone, secondAtThirty.session.version, { type: 'previous' });
+  assert.equal(legacyPrevious.session.trackId, second);
+  assert.equal(legacyPrevious.session.anchorPosition, 0);
+  const latePreviousBase = await command(telegram, phone, legacyPrevious.session.version, { type: 'seek', position: 30 });
+  const latePrevious = await command(telegram, phone, latePreviousBase.session.version, {
+    type: 'previous', skipRestart: true,
+  });
+  assert.equal(latePrevious.session.trackId, first);
+  assert.equal(latePrevious.session.anchorPosition, 0);
+  assert.equal(latePrevious.session.activeDeviceId, desktop.deviceId);
+  assert.equal(latePrevious.session.leaseUntil, latePreviousBase.session.leaseUntil);
+  assert.equal(latePrevious.session.playing, true);
+  const pausedForPrevious = await command(telegram, phone, latePrevious.session.version, { type: 'pause' });
+  const firstInOrder = await command(telegram, phone, pausedForPrevious.session.version, {
+    type: 'previous', skipRestart: true,
+  });
+  assert.equal(firstInOrder.session.trackId, first);
+  assert.equal(firstInOrder.session.anchorPosition, 0);
+  assert.equal(firstInOrder.session.activeDeviceId, desktop.deviceId);
+  assert.equal(firstInOrder.session.playing, false);
+  const next = await command(telegram, phone, firstInOrder.session.version, { type: 'next' });
   assert.equal(next.session.trackId, second);
   assert.equal(next.session.anchorPosition, 0);
   assert.equal(next.session.activeDeviceId, desktop.deviceId);
